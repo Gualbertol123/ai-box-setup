@@ -7,25 +7,24 @@
 -------------------------------------------------------------------------------
  A. GET THE KIT ONTO THE SERVER
 -------------------------------------------------------------------------------
- On your PC: copy ai-box-setup-v3.zip onto the USB stick. Plug it into the
- server, then:
+ Straight from GitHub (needs only the server's network cable):
 
-   lsblk
-   # find the stick: the small disk with TRAN "usb" — e.g. sdc, partition sdc1
-   mkdir -p /mnt/usb
-   mount /dev/sdc1 /mnt/usb          # use YOUR stick's partition name
    cd /home/gualberto
-   python3 -m zipfile -e /mnt/usb/ai-box-setup-v3.zip .
+   git clone https://github.com/Gualbertol123/ai-box-setup.git
    cd /home/gualberto/ai-box-setup
    ls
    # expect: START-HERE.txt README.txt setup-server.sh ai-box ai-box.conf.example
    #         docker-compose.yml litellm-config.yaml stack.env.example
    #         setup-storage.sh claude-local.sh claude-local.ps1 wake-ai-box.sh
-   umount /mnt/usb
 
- Older copies (e.g. /home/gualberto/ai-box from before) aren't used: you can
- delete them. If you already did the manual disk steps from before (mkfs on
- sda with label "opt", the /opt line in /etc/fstab, /etc/docker/daemon.json):
+ Later, to get a newer version of the kit:  cd /home/gualberto/ai-box-setup && git pull
+
+ Without git:  wget https://github.com/Gualbertol123/ai-box-setup/archive/refs/heads/main.zip
+               python3 -m zipfile -e main.zip .   (folder: ai-box-setup-main)
+
+ Older copies (e.g. /home/gualberto/ai-box from a USB stick) aren't used: you
+ can delete them. If you already did the manual disk steps from before (mkfs
+ on sda with label "opt", the /opt line in /etc/fstab, /etc/docker/daemon.json):
  leave them. The script recognises that disk and keeps it.
 
 -------------------------------------------------------------------------------
