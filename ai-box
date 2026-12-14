@@ -1,0 +1,464 @@
+#!/usr/bin/env bash
+# ai-box — everyday control for the ai-box server. Installed to /usr/local/sbin.
+#
+#   sudo ai-box status                 one-screen overview
+#   sudo ai-box doctor                 check everything, say what's wrong + how to fix
+#   sudo ai-box info                   URLs, keys, Claude Code settings
+#   sudo ai-box logs <what>            big | fast | litellm | webui | n8n | portainer | db | setup
+#   sudo ai-box restart [what]         all | models | big | fast | stack | <container>
+#   sudo ai-box key add <name> [--rpm N] [--parallel N] [--models a,b] [--budget USD]
+#   sudo ai-box key list
+#   sudo ai-box key revoke <name>
+#   sudo ai-box update [system|stack|llama|all]
+#   sudo ai-box backup                 (also runs nightly)
+#   sudo ai-box restore <backup-dir>
+#   sudo ai-box models [prune]         what's loaded / delete unused downloads
+#   sudo ai-box reconfigure            re-apply /etc/ai-box/ai-box.conf
+
+# No `set -e`: status/doctor must keep going past failed checks. Steps that
+# must not fail are checked explicitly.
+set -uo pipefail
+
+STACK_DIR=/opt/ai-box
+KIT_DIR=/opt/ai-box/kit
+CONF=/etc/ai-box/ai-box.conf
+STATE=/etc/ai-box/state.env
+MODELS_DIR=/opt/models
+ENV_BIG=/etc/llama-server-big.env
+
+C_OK=$'\033[32m'; C_BAD=$'\033[31m'; C_WARN=$'\033[33m'; C_DIM=$'\033[2m'; C_B=$'\033[1m'; C_0=$'\033[0m'
+[[ -t 1 ]] || { C_OK=; C_BAD=; C_WARN=; C_DIM=; C_B=; C_0=; }
+say()  { printf '\n%s==> %s%s\n' "$C_B" "$*" "$C_0"; }
+die()  { printf '%sXX  %s%s\n' "$C_BAD" "$*" "$C_0" >&2; exit 1; }
+yesish() { [[ "${1,,}" =~ ^(y|yes|on|true|1)$ ]]; }
+
+[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+
+# ---- config + state (written by setup-server.sh) ----
+BACKUP_DIR=/var/backups/ai-box BACKUP_KEEP=7 FAST_ENABLED=no BIG_ALIAS="" FAST_ALIAS="" FQDN=""
+BIG_CTX=131072 BIG_PARALLEL=2 EXPOSE_GATEWAY=yes
+set +u
+# shellcheck disable=SC1090
+[[ -f "$CONF" ]] && . "$CONF"
+# shellcheck disable=SC1090
+[[ -f "$STATE" ]] && . "$STATE"
+set -u
+[[ "$BACKUP_DIR" == auto ]] && BACKUP_DIR="$(mountpoint -q /srv/data 2>/dev/null && echo /srv/data/backups || echo /var/backups/ai-box)"
+
+dc() { (cd "$STACK_DIR" && docker compose --env-file stack.env "$@"); }
+stack_env() { grep -oP "^$1=\K.*" "$STACK_DIR/stack.env" 2>/dev/null || true; }
+master_key() { stack_env LITELLM_MASTER_KEY; }
+litellm() {  # litellm METHOD PATH [json]
+  local m="$1" p="$2" d="${3:-}"
+  curl -sS --max-time 30 -X "$m" -H "Authorization: Bearer $(master_key)" -H 'content-type: application/json' \
+    ${d:+-d "$d"} "http://127.0.0.1:4000$p"
+}
+
+# ---- check helpers (doctor) ----
+FAILS=0 WARNS=0
+pass() { printf '  %s✓%s %s\n' "$C_OK" "$C_0" "$1"; }
+fail() { printf '  %s✗ %s%s\n' "$C_BAD" "$1" "$C_0"; [[ -n "${2:-}" ]] && printf '      %s→ %s%s\n' "$C_DIM" "$2" "$C_0"; FAILS=$((FAILS + 1)); }
+note() { printf '  %s! %s%s\n' "$C_WARN" "$1" "$C_0"; [[ -n "${2:-}" ]] && printf '      %s→ %s%s\n' "$C_DIM" "$2" "$C_0"; WARNS=$((WARNS + 1)); }
+
+default_kernel() {
+  find /boot -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' | sed 's/^vmlinuz-//' | grep -v -- '-old$' | sort -V | tail -n1
+}
+kernel_has_nvidia() { [[ "$(modinfo -k "$1" -F license nvidia 2>/dev/null || true)" == NVIDIA ]]; }
+age_hours() { echo $(( ( $(date +%s) - $(stat -c %Y "$1") ) / 3600 )); }
+last_backup() { find "$BACKUP_DIR" -maxdepth 1 -type d -name 'ai-box-*' 2>/dev/null | sort | tail -n1; }
+
+# =============================================================== status ======
+cmd_status() {
+  printf '%sai-box%s  %s  ·  up %s  ·  load %s\n' "$C_B" "$C_0" "${FQDN:-$(hostname)}" \
+    "$(uptime -p | sed 's/^up //')" "$(cut -d' ' -f1-3 /proc/loadavg)"
+  free -g | awk '/Mem:/ {printf "RAM    %d / %d GiB used\n", $3, $2} /Swap:/ {if ($2>0) printf "Swap   %d / %d GiB used\n", $3, $2}'
+  df -h --output=target,used,size,pcent / /opt /srv/data 2>/dev/null | awk 'NR>1 && !seen[$1]++ {printf "Disk   %-10s %s / %s (%s)\n", $1, $2, $3, $4}'
+  if nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw \
+      --format=csv,noheader,nounits | awk -F', ' '{printf "GPU%s   %s  %s%% busy  %s/%s MiB  %s°C  %sW\n", $1, $2, $3, $4, $5, $6, $7}'
+  else
+    printf 'GPU    %sDRIVER NOT LOADED%s  (sudo ai-box doctor)\n' "$C_BAD" "$C_0"
+  fi
+  echo
+  local s st h
+  for s in big fast; do
+    [[ "$s" == fast && "$FAST_ENABLED" != yes ]] && continue
+    st="$(systemctl is-active "llama-server-$s" 2>/dev/null || true)"
+    local port=8080; [[ $s == fast ]] && port=8081
+    h="$(curl -s --max-time 2 "http://127.0.0.1:$port/health" | grep -o '"status":"[a-z]*"' | cut -d'"' -f4 || true)"
+    local alias; [[ $s == big ]] && alias="$BIG_ALIAS" || alias="$FAST_ALIAS"
+    printf 'Model  %-5s %-14s %s%-8s%s health:%s\n' "$s" "$alias" "$([[ $st == active ]] && echo "$C_OK" || echo "$C_BAD")" "$st" "$C_0" "${h:-down}"
+  done
+  echo
+  if systemctl is-active --quiet docker; then
+    dc ps --format 'table {{.Service}}\t{{.Status}}' 2>/dev/null | sed 's/^/       /' | sed '1s/^       /Stack  /'
+  else
+    printf 'Stack  %sdocker not running%s\n' "$C_BAD" "$C_0"
+  fi
+  echo
+  if command -v tailscale >/dev/null && [[ "$(tailscale status --json 2>/dev/null | jq -r .BackendState)" == Running ]]; then
+    echo "Tailnet online  https://${FQDN}"
+  else
+    printf 'Tailnet %sOFFLINE%s  (sudo tailscale up)\n' "$C_BAD" "$C_0"
+  fi
+  local b; b="$(last_backup)"
+  if [[ -n "$b" ]]; then echo "Backup  last $(basename "$b") ($(age_hours "$b")h ago)"; else printf 'Backup  %snone yet%s  (sudo ai-box backup)\n' "$C_WARN" "$C_0"; fi
+  [[ -f /var/run/reboot-required ]] && printf '%sReboot required%s (after: sudo ai-box update system — it checks the driver first)\n' "$C_WARN" "$C_0"
+  return 0
+}
+
+cmd_motd() {
+  local s out=""
+  for s in big fast; do
+    [[ "$s" == fast && "$FAST_ENABLED" != yes ]] && continue
+    systemctl is-active --quiet "llama-server-$s" 2>/dev/null && out+=" $s:ok" || out+=" $s:DOWN"
+  done
+  nvidia-smi -L >/dev/null 2>&1 && out+=" gpu:ok" || out+=" gpu:NO-DRIVER"
+  if [[ ! -f /var/lib/ai-box-setup/phase2-done ]]; then
+    if [[ -f /var/lib/ai-box-setup/phase1-done ]]; then
+      echo " ai-box: phase 1 done — next: sudo bash $KIT_DIR/setup-server.sh"
+    fi
+    return 0
+  fi
+  echo " ai-box:$out   ·  sudo ai-box status | doctor"
+}
+
+# =============================================================== doctor ======
+cmd_doctor() {
+  say "Driver & GPU"
+  local run k; run="$(uname -r)"; k="$(default_kernel)"
+  if nvidia-smi >/dev/null 2>&1; then pass "nvidia-smi works ($(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1))"
+  else fail "nvidia-smi can't reach the GPU" "journalctl -k -b | grep -iE 'nvidia|nvrm'   ·   is the module there: modinfo nvidia"; fi
+  kernel_has_nvidia "$run" && pass "running kernel $run has the nvidia module" || fail "running kernel $run has no nvidia module" "sudo ai-box update system"
+  if [[ "$k" != "$run" ]]; then
+    kernel_has_nvidia "$k" && pass "next-boot kernel $k has the nvidia module" \
+      || fail "next-boot kernel $k has NO nvidia module — don't reboot" "sudo ai-box update system   (installs/repairs it)"
+  fi
+  lsmod | grep -q '^nouveau' && fail "nouveau is loaded (conflicts with nvidia)" "sudo update-initramfs -u -k all && reboot"
+  if nvidia-smi >/dev/null 2>&1; then
+    local t; t="$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits | sort -n | tail -1)"
+    ((t < 83)) && pass "GPU temperature ${t}°C" || note "GPU is hot: ${t}°C" "check fans/dust; or set GPU_POWER_LIMIT in $CONF"
+  fi
+
+  say "Models"
+  local key; key="$(grep -oP '^LLAMA_API_KEY=\K.*' "$ENV_BIG" 2>/dev/null || true)"
+  local s port
+  for s in big fast; do
+    [[ "$s" == fast && "$FAST_ENABLED" != yes ]] && continue
+    port=8080; [[ $s == fast ]] && port=8081
+    if ! systemctl is-active --quiet "llama-server-$s"; then
+      fail "llama-server-$s is not running" "sudo ai-box logs $s"; continue
+    fi
+    if curl -sf --max-time 5 "http://127.0.0.1:$port/health" >/dev/null; then pass "llama-server-$s healthy on :$port"
+    else note "llama-server-$s running but not ready (still loading?)" "sudo ai-box logs $s"; continue; fi
+    local code; code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Authorization: Bearer $key" "http://127.0.0.1:$port/v1/models")"
+    [[ "$code" == 200 ]] && pass "API key accepted on :$port" || fail "API key rejected on :$port (HTTP $code)" "compare $ENV_BIG with /opt/ai-box/stack.env"
+    local nr; nr="$(systemctl show -p NRestarts --value "llama-server-$s")"
+    ((nr > 0)) && note "llama-server-$s restarted $nr time(s) since boot" "sudo ai-box logs $s   (out of memory? try a smaller MODEL_PROFILE)"
+  done
+  local avail; avail="$(awk '/MemAvailable/ {printf "%d", $2/1048576}' /proc/meminfo)"
+  ((avail >= 2)) && pass "RAM available: ${avail} GiB" || note "RAM nearly full (${avail} GiB available)" "smaller MODEL_PROFILE, or FAST_ENABLE=no, in $CONF"
+
+  say "App stack"
+  if ! systemctl is-active --quiet docker; then fail "Docker is not running" "sudo systemctl start docker"
+  else
+    local svc health
+    while IFS=$'\t' read -r svc health; do
+      case "$health" in
+        *healthy*|"running") pass "$svc: $health" ;;
+        *) fail "$svc: ${health:-missing}" "sudo ai-box logs $svc" ;;
+      esac
+    done < <(dc ps -a --format '{{.Service}}\t{{.State}}{{if .Health}} ({{.Health}}){{end}}' 2>/dev/null | sed 's/running (healthy)/healthy/')
+    # The firewall path that bit earlier versions: container -> host model port.
+    local r; r="$(litellm POST /v1/chat/completions "{\"model\":\"$BIG_ALIAS\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" 2>&1 || true)"
+    if grep -q '"choices"' <<<"$r"; then pass "LiteLLM → big model works (gateway path OK)"
+    else fail "LiteLLM can't get an answer from the big model" "firewall: sudo ufw status | grep 8080  (needs the Docker subnet)  ·  ${r:0:160}"; fi
+    curl -sf --max-time 5 http://127.0.0.1:3000/health >/dev/null && pass "Open WebUI answers" || fail "Open WebUI not answering" "sudo ai-box logs webui"
+  fi
+
+  say "Network & security"
+  if [[ "$(tailscale status --json 2>/dev/null | jq -r .BackendState)" == Running ]]; then
+    pass "Tailscale online ($FQDN)"
+    local exp; exp="$(tailscale status --json | jq -r '.Self.KeyExpiry // empty')"
+    [[ -n "$exp" ]] && note "Tailscale key expires $exp" "admin console → Machines → this box → Disable key expiry"
+    tailscale serve status 2>/dev/null | grep -q '3000' && pass "Open WebUI published at https://$FQDN" \
+      || fail "Open WebUI isn't published on the tailnet" "enable MagicDNS + HTTPS in the Tailscale admin console, then sudo ai-box reconfigure"
+  else
+    fail "Tailscale is not connected" "sudo tailscale up"
+  fi
+  ufw status | grep -q 'Status: active' && pass "firewall active" || fail "firewall inactive" "sudo ai-box reconfigure"
+  systemctl is-active --quiet fail2ban && pass "fail2ban running" || note "fail2ban not running" "sudo systemctl restart fail2ban"
+
+  say "Disks, backups, updates"
+  if [[ -n "${OPT_UUID:-}" ]]; then
+    if mountpoint -q /opt; then pass "/opt is mounted from its own disk"
+    else fail "/opt (models + Docker disk) is NOT mounted" "lsblk ; mount /opt ; then sudo ai-box restart all"; fi
+  fi
+  local m pct
+  for m in / /opt /srv/data; do
+    mountpoint -q "$m" 2>/dev/null || [[ "$m" == / ]] || continue
+    pct="$(df --output=pcent "$m" | tail -1 | tr -dc 0-9)"
+    ((pct < 85)) && pass "$m ${pct}% full" || fail "$m ${pct}% full" "sudo ai-box models prune ; docker system prune ; move data to /srv/data"
+  done
+  local d rc
+  if command -v smartctl >/dev/null; then
+    for d in $(lsblk -dno NAME,TYPE | awk '$2=="disk" && $1 !~ /^(zram|loop|ram)/ {print $1}'); do
+      smartctl -H "/dev/$d" >/dev/null 2>&1; rc=$?
+      # bit 1/2 = couldn't open / no SMART (VMs, some USB) -> skip; bit 3 = failing
+      (( rc & 6 )) && continue
+      (( rc & 8 )) && fail "disk /dev/$d SMART health is FAILING" "back up now: sudo ai-box backup; replace the disk" \
+        || pass "disk /dev/$d SMART health OK"
+    done
+  fi
+  local b; b="$(last_backup)"
+  if [[ -z "$b" ]]; then note "no backup yet" "sudo ai-box backup"
+  elif (($(age_hours "$b") > 48)); then fail "last backup is $(age_hours "$b")h old" "systemctl status ai-box-backup.service"
+  else pass "last backup $(basename "$b")"; fi
+  systemctl is-enabled --quiet ai-box-backup.timer && pass "nightly backup timer on" || note "backup timer off" "sudo ai-box reconfigure"
+  systemctl is-enabled --quiet unattended-upgrades && pass "automatic security updates on" || note "unattended-upgrades disabled"
+  local held; held="$(apt list --upgradable 2>/dev/null | grep -cE '^(linux-|nvidia-|libnvidia-|cuda-)' || true)"
+  ((held > 0)) && note "$held kernel/driver/CUDA update(s) waiting" "sudo ai-box update system"
+  [[ -f /var/run/reboot-required ]] && note "a reboot is pending" "sudo ai-box update system, then sudo reboot"
+
+  echo
+  if ((FAILS == 0)); then printf '%sAll good%s (%d note%s).\n' "$C_OK" "$C_0" "$WARNS" "$([[ $WARNS == 1 ]] || echo s)"
+  else printf '%s%d problem(s)%s, %d note(s). Fix the ✗ items from the top.\n' "$C_BAD" "$FAILS" "$C_0" "$WARNS"; return 1; fi
+}
+
+# ================================================================= logs ======
+cmd_logs() {
+  local what="${1:-}"; shift || true
+  case "$what" in
+    big|fast) exec journalctl -u "llama-server-$what" -n 200 -f ;;
+    litellm|n8n|portainer) dc logs -f --tail 200 "$what" ;;
+    webui|open-webui) dc logs -f --tail 200 open-webui ;;
+    db|litellm-db) dc logs -f --tail 200 litellm-db ;;
+    setup) exec less +G /var/log/ai-box-setup.log ;;
+    backup) exec journalctl -u ai-box-backup -n 100 --no-pager ;;
+    "") die "Which logs? big | fast | litellm | webui | n8n | portainer | db | setup | backup" ;;
+    *) exec journalctl -u "$what" -n 200 -f ;;
+  esac
+}
+
+# ============================================================== restart ======
+cmd_restart() {
+  local what="${1:-all}"
+  case "$what" in
+    all) cmd_restart models; cmd_restart stack ;;
+    models) systemctl restart llama-server-big; [[ "$FAST_ENABLED" == yes ]] && systemctl restart llama-server-fast; echo "Models restarting (big takes a few minutes to load)." ;;
+    big|fast) systemctl restart "llama-server-$what" ;;
+    stack) dc up -d --force-recreate ;;
+    webui) dc restart open-webui ;;
+    *) dc restart "$what" ;;
+  esac
+}
+
+# ================================================================= keys ======
+cmd_key() {
+  local sub="${1:-list}"; shift || true
+  curl -sf --max-time 5 http://127.0.0.1:4000/health/liveliness >/dev/null || die "LiteLLM isn't running (sudo ai-box logs litellm)."
+  case "$sub" in
+    add)
+      local name="${1:-}"; [[ -n "$name" ]] || die "Usage: ai-box key add <name> [--rpm N] [--parallel N] [--models a,b] [--budget USD]"
+      shift
+      local rpm="" par="" models="" budget=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --rpm) rpm="$2"; shift 2 ;;
+          --parallel) par="$2"; shift 2 ;;
+          --models) models="$2"; shift 2 ;;
+          --budget) budget="$2"; shift 2 ;;
+          *) die "Unknown option $1" ;;
+        esac
+      done
+      local body; body="$(jq -n --arg a "$name" --arg r "$rpm" --arg p "$par" --arg m "$models" --arg b "$budget" '
+        {key_alias: $a, metadata: {created_by: "ai-box"}}
+        + (if $r != "" then {rpm_limit: ($r|tonumber)} else {} end)
+        + (if $p != "" then {max_parallel_requests: ($p|tonumber)} else {} end)
+        + (if $m != "" then {models: ($m|split(","))} else {} end)
+        + (if $b != "" then {max_budget: ($b|tonumber)} else {} end)')"
+      local r; r="$(litellm POST /key/generate "$body")"
+      local k; k="$(jq -r '.key // empty' <<<"$r")"
+      [[ -n "$k" ]] || die "LiteLLM refused: $r"
+      cat <<EOF
+Key for '$name':
+
+  $k
+
+Use it with any OpenAI-compatible client:
+  base URL  $(yesish "$EXPOSE_GATEWAY" && echo "https://$FQDN:8443/v1   (from your tailnet)" || echo "http://127.0.0.1:4000/v1   (on the box)")
+            http://litellm:4000/v1   (from containers in the stack, e.g. n8n)
+  models    local-big, local-fast$( [[ -n "$models" ]] && echo "   (restricted to: $models)")
+Revoke:     sudo ai-box key revoke $name
+EOF
+      ;;
+    list)
+      litellm GET "/key/list?return_full_object=true&size=200" | jq -r '
+        (["NAME","KEY","RPM","PARALLEL","MODELS","SPEND"] | @tsv),
+        (.keys[] | [(.key_alias // "-"), (.key_name // "-"), (.rpm_limit // "-"|tostring),
+          (.max_parallel_requests // "-"|tostring), ((.models // []) | if length==0 then "all" else join(",") end),
+          ((.spend // 0) * 100 | round / 100 | tostring)] | @tsv)' | column -t -s $'\t'
+      ;;
+    revoke|delete|rm)
+      local name="${1:-}"; [[ -n "$name" ]] || die "Usage: ai-box key revoke <name>"
+      local tokens; tokens="$(litellm GET "/key/list?return_full_object=true&size=200&key_alias=$name" \
+        | jq -c --arg a "$name" '[.keys[] | select(.key_alias == $a) | .token]')"
+      [[ "$tokens" != "[]" && -n "$tokens" ]] || die "No key named '$name'."
+      litellm POST /key/delete "{\"keys\": $tokens}" >/dev/null && echo "Revoked '$name'."
+      ;;
+    *) die "ai-box key add|list|revoke" ;;
+  esac
+}
+
+# =============================================================== update ======
+cmd_update() {
+  local what="${1:-all}"
+  case "$what" in
+    system)
+      say "System updates (including the kernel and the NVIDIA driver, together)"
+      apt-get update || die "apt-get update failed."
+      DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold full-upgrade || die "Upgrade failed — don't reboot; see above."
+      # Make sure the pre-built NVIDIA module exists for whatever kernel arrived.
+      ubuntu-drivers install nvidia:580 >/dev/null 2>&1 || true
+      apt-get -y autoremove
+      say "Checking the next-boot kernel has the NVIDIA driver"
+      if bash "$KIT_DIR/setup-server.sh" verify-driver; then
+        if [[ -f /var/run/reboot-required ]]; then echo; echo "Safe to reboot now:  sudo reboot"; else echo "No reboot needed."; fi
+      else
+        die "Don't reboot yet — see above. Re-run 'sudo ai-box update system' later (Ubuntu may not have published the driver for the new kernel yet)."
+      fi
+      ;;
+    stack)
+      say "Backing up before updating the stack"
+      say "Pulling new images"
+      cmd_backup || die "Backup failed — not updating."
+      dc pull || die "Pull failed; nothing changed."
+      dc up -d --remove-orphans
+      docker image prune -f >/dev/null
+      sleep 20; dc ps
+      ;;
+    llama)
+      say "Rebuilding llama.cpp at the newest release (the old build is kept for rollback)"
+      bash "$KIT_DIR/setup-server.sh" update-llama
+      ;;
+    all) cmd_update system; cmd_update stack; echo; echo "llama.cpp is not auto-updated: sudo ai-box update llama" ;;
+    *) die "ai-box update system|stack|llama|all" ;;
+  esac
+}
+
+# =============================================================== backup ======
+cmd_backup() {
+  local ts dest rc=0; ts="$(date +%Y%m%d-%H%M%S)"; dest="$BACKUP_DIR/ai-box-$ts"
+  mkdir -p "$dest" || die "Can't create $dest"; chmod 700 "$BACKUP_DIR" "$dest"
+  echo "Backing up to $dest"
+  # 1) configuration + every secret (stack.env, model keys, tailscale-independent)
+  tar czf "$dest/config.tar.gz" --ignore-failed-read -C / \
+    etc/ai-box opt/ai-box/stack.env opt/ai-box/docker-compose.yml opt/ai-box/litellm-config.yaml \
+    etc/llama-server-big.env etc/llama-server-fast.env root/ai-box-access.txt 2>/dev/null || true
+  # 2) LiteLLM database (keys, spend) — a consistent dump while running
+  if dc ps --status running --services 2>/dev/null | grep -qx litellm-db; then
+    dc exec -T litellm-db pg_dump -U litellm -d litellm --clean --if-exists | gzip >"$dest/litellm-db.sql.gz" \
+      || { echo "  ! database dump failed"; rc=1; }
+  else
+    echo "  ! litellm-db not running; skipped the database dump"
+  fi
+  # 3) app volumes — apps paused for a few seconds so their SQLite files are consistent
+  local img; img="$(docker inspect -f '{{.Config.Image}}' "$(dc ps -q litellm-db 2>/dev/null | head -1)" 2>/dev/null || echo postgres:16)"
+  [[ -n "$img" ]] || img=postgres:16
+  dc stop open-webui n8n portainer >/dev/null 2>&1 || true
+  local v
+  for v in open-webui n8n portainer; do
+    docker volume inspect "ai-box_$v" >/dev/null 2>&1 || continue
+    docker run --rm -v "ai-box_$v:/v:ro" -v "$dest:/b" --entrypoint tar "$img" czf "/b/vol-$v.tar.gz" -C /v . || rc=1
+  done
+  dc start portainer n8n open-webui >/dev/null 2>&1 || dc up -d >/dev/null
+  (cd "$dest" && sha256sum ./* >SHA256SUMS)
+  du -sh "$dest" | awk '{print "  size " $1}'
+  # retention
+  local old
+  mapfile -t old < <(find "$BACKUP_DIR" -maxdepth 1 -type d -name 'ai-box-*' | sort | head -n -"$BACKUP_KEEP")
+  ((${#old[@]})) && { rm -rf "${old[@]}"; echo "  pruned ${#old[@]} old backup(s)"; }
+  ((rc == 0)) || die "Backup incomplete (see above): $dest"
+  echo "Done. Copy $BACKUP_DIR off the box now and then (it holds your secrets)."
+}
+
+cmd_restore() {
+  local src="${1:-}"
+  [[ -d "$src" && -f "$src/config.tar.gz" ]] || die "Usage: ai-box restore <backup-dir>   (e.g. $(last_backup))"
+  (cd "$src" && sha256sum -c --quiet SHA256SUMS) || die "Checksums don't match — backup damaged."
+  echo "This REPLACES the current chats, workflows, gateway keys and secrets with $src."
+  read -r -p "Type 'restore' to continue: " a; [[ "$a" == restore ]] || die "Cancelled."
+  say "Stopping the stack"
+  dc stop || die "Couldn't stop the stack."
+  say "Restoring configuration and secrets"
+  tar xzf "$src/config.tar.gz" -C / || die "Couldn't unpack config.tar.gz"
+  local img; img="$(docker inspect -f '{{.Config.Image}}' "$(dc ps -aq litellm-db | head -1)" 2>/dev/null || echo postgres:16)"
+  local v
+  for v in open-webui n8n portainer; do
+    [[ -f "$src/vol-$v.tar.gz" ]] || continue
+    say "Restoring volume $v"
+    docker volume create "ai-box_$v" >/dev/null
+    docker run --rm -v "ai-box_$v:/v" -v "$src:/b:ro" --entrypoint sh "$img" \
+      -c "find /v -mindepth 1 -delete && tar xzf /b/vol-$v.tar.gz -C /v" || die "Volume $v restore failed."
+  done
+  if [[ -f "$src/litellm-db.sql.gz" ]]; then
+    say "Restoring the LiteLLM database"
+    dc up -d litellm-db
+    local _i; for _i in $(seq 1 30); do dc exec -T litellm-db pg_isready -U litellm >/dev/null 2>&1 && break; sleep 2; done
+    gunzip -c "$src/litellm-db.sql.gz" | dc exec -T litellm-db psql -q -U litellm -d litellm >/dev/null
+  fi
+  say "Starting everything"
+  systemctl restart llama-server-big; [[ "$FAST_ENABLED" == yes ]] && systemctl restart llama-server-fast
+  dc up -d
+  echo "Restored. Check with: sudo ai-box doctor"
+}
+
+# =============================================================== models ======
+cmd_models() {
+  case "${1:-}" in
+    prune)
+      local inuse=() f d
+      for f in /etc/llama-server-*.env; do [[ -f $f ]] && inuse+=("$(dirname "$(grep -oP '^MODEL_FILE=\K.*' "$f")")"); done
+      inuse+=("$MODELS_DIR/$BIG_ALIAS/mmproj")
+      while IFS= read -r d; do
+        local keep=0 u; for u in "${inuse[@]}"; do [[ "$d" == "$u" ]] && keep=1; done
+        ((keep)) && continue
+        read -r -p "Delete unused $d ($(du -sh "$d" | cut -f1))? [y/N] " a
+        [[ "${a,,}" == y* ]] && rm -rf "$d" && echo "  deleted"
+      done < <(find "$MODELS_DIR" -mindepth 2 -maxdepth 2 -type d | sort)
+      ;;
+    *)
+      echo "Profile: ${MODEL_PROFILE:-?}   context: $BIG_CTX tokens / $BIG_PARALLEL slots"
+      local f; for f in /etc/llama-server-*.env; do
+        [[ -f "$f" ]] || continue
+        printf '%s  %s\n    %s\n' "$(basename "$f" .env | sed 's/llama-server-//')" \
+          "$(grep -oP '^MODEL_ALIAS=\K.*' "$f")" "$(grep -oP '^MODEL_FILE=\K.*' "$f")"
+      done
+      echo; du -sh "$MODELS_DIR"/*/* 2>/dev/null | sed 's/^/  /'
+      echo; echo "Change model size: edit MODEL_PROFILE in $CONF, then sudo ai-box reconfigure"
+      ;;
+  esac
+}
+
+cmd_info() {
+  [[ -f /root/ai-box-access.txt ]] && cat /root/ai-box-access.txt || die "No access file yet — run setup phase 2."
+}
+
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  doctor|check) cmd_doctor ;;
+  info) cmd_info ;;
+  logs) shift; cmd_logs "$@" ;;
+  restart) shift; cmd_restart "$@" ;;
+  key|keys) shift; cmd_key "$@" ;;
+  update) shift; cmd_update "$@" ;;
+  backup) cmd_backup ;;
+  restore) shift; cmd_restore "$@" ;;
+  models) shift; cmd_models "$@" ;;
+  reconfigure) exec bash "$KIT_DIR/setup-server.sh" phase2 ;;
+  motd) cmd_motd ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac

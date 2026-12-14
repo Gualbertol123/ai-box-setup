@@ -1,0 +1,152 @@
+# The application + gateway stack for ai-box.
+#
+# EVERY published port binds to 127.0.0.1 on purpose: Docker writes its own
+# iptables rules and bypasses UFW, so "-p 3000:8080" alone would expose the app
+# to your whole LAN. Remote access goes through Tailscale instead:
+#   Open WebUI  -> tailscale serve https://<box>         (port 443)
+#   LiteLLM     -> tailscale serve https://<box>:8443    (EXPOSE_GATEWAY=yes)
+#   n8n, Portainer, LiteLLM UI -> SSH port-forward over Tailscale
+#
+# Managed by setup-server.sh and `ai-box`. By hand:
+#   cd /opt/ai-box && docker compose --env-file stack.env up -d
+# Secrets come from stack.env (next to this file, root-only).
+#
+# Image versions: the defaults follow each project's stable channel. To pin
+# one (recommended once things work), set e.g.  N8N_IMAGE=docker.n8n.io/n8nio/n8n:1.123.108
+# in stack.env. `sudo ai-box update stack` backs up first, then pulls.
+
+name: ai-box
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "3" }
+
+services:
+  # ---- Postgres: LiteLLM's virtual keys, budgets, spend, logs ----
+  litellm-db:
+    image: ${POSTGRES_IMAGE:-postgres:16}
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${LITELLM_DB_PASSWORD}
+    volumes:
+      - litellm-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging: *logging
+    restart: unless-stopped
+
+  # ---- LiteLLM: the one gateway every agent/app points at ----
+  litellm:
+    image: ${LITELLM_IMAGE:-ghcr.io/berriai/litellm:main-stable}
+    depends_on:
+      litellm-db: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - ./litellm-config.yaml:/app/config.yaml:ro
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}      # encrypts stored credentials; never change
+      LLAMA_API_KEY: ${LLAMA_API_KEY}
+      CLOUD_API_KEY: ${CLOUD_API_KEY:-}
+      DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD}@litellm-db:5432/litellm
+      STORE_MODEL_IN_DB: "False"
+      LITELLM_TELEMETRY: "False"
+      UI_USERNAME: admin
+      UI_PASSWORD: ${LITELLM_MASTER_KEY}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"      # reach llama-server on the host
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    logging: *logging
+    restart: unless-stopped
+
+  # ---- Open WebUI: multi-user chat (your friends) ----
+  open-webui:
+    image: ${OPENWEBUI_IMAGE:-ghcr.io/open-webui/open-webui:main}
+    depends_on:
+      litellm: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:3000:8080"
+    environment:
+      OPENAI_API_BASE_URLS: http://litellm:4000/v1
+      OPENAI_API_KEYS: ${LITELLM_MASTER_KEY}
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY}
+      ENABLE_SIGNUP: "true"          # friends can request an account...
+      DEFAULT_USER_ROLE: pending     # ...but sit at "pending" until you approve
+      ENABLE_OLLAMA_API: "false"
+      ANONYMIZED_TELEMETRY: "false"
+      SCARF_NO_ANALYTICS: "true"
+      DO_NOT_TRACK: "true"
+      # NOTE: Open WebUI saves these settings in its database on first start;
+      # later changes are made in Admin Panel -> Settings, not here.
+    volumes:
+      - open-webui:/app/backend/data
+    logging: *logging
+    restart: unless-stopped
+
+  # ---- n8n: visual workflows + AI agent nodes ----
+  n8n:
+    image: ${N8N_IMAGE:-docker.n8n.io/n8nio/n8n:stable}
+    depends_on:
+      litellm: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      N8N_HOST: ${N8N_HOST:-ai-box}
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      WEBHOOK_URL: ${N8N_WEBHOOK_URL:-}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+      N8N_SECURE_COOKIE: "false"     # OK: reached only via SSH forward over Tailscale
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_RUNNERS_ENABLED: "true"
+      GENERIC_TIMEZONE: ${TZ:-Europe/Rome}
+      TZ: ${TZ:-Europe/Rome}
+      # In n8n, point the OpenAI / Chat Model node at  http://litellm:4000/v1
+      # with a key from:  sudo ai-box key add n8n
+    volumes:
+      - n8n:/home/node/.n8n
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    logging: *logging
+    restart: unless-stopped
+
+  # ---- Portainer: manage all the project stacks from a browser ----
+  portainer:
+    image: ${PORTAINER_IMAGE:-portainer/portainer-ce:lts}
+    ports:
+      - "127.0.0.1:9443:9443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer:/data
+    logging: *logging
+    restart: unless-stopped
+
+# A fixed subnet, so the host firewall can let exactly this stack (LiteLLM)
+# reach the llama-servers on ports 8080/8081 — and nothing else on the LAN.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${DOCKER_SUBNET:-172.30.0.0/24}
+
+volumes:
+  litellm-db:
+  open-webui:
+  n8n:
+  portainer:

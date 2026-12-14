@@ -1,0 +1,92 @@
+===============================================================================
+ ai-box — START HERE  (commands for this server, logged in as root)
+===============================================================================
+ You're root, so no "sudo" is needed below (it does no harm if you add it).
+ Lines starting with # are notes, not commands.
+
+-------------------------------------------------------------------------------
+ A. GET THE KIT ONTO THE SERVER
+-------------------------------------------------------------------------------
+ On your PC: copy ai-box-setup-v3.zip onto the USB stick. Plug it into the
+ server, then:
+
+   lsblk
+   # find the stick: the small disk with TRAN "usb" — e.g. sdc, partition sdc1
+   mkdir -p /mnt/usb
+   mount /dev/sdc1 /mnt/usb          # use YOUR stick's partition name
+   cd /home/gualberto
+   python3 -m zipfile -e /mnt/usb/ai-box-setup-v3.zip .
+   cd /home/gualberto/ai-box-setup
+   ls
+   # expect: START-HERE.txt README.txt setup-server.sh ai-box ai-box.conf.example
+   #         docker-compose.yml litellm-config.yaml stack.env.example
+   #         setup-storage.sh claude-local.sh claude-local.ps1 wake-ai-box.sh
+   umount /mnt/usb
+
+ Older copies (e.g. /home/gualberto/ai-box from before) aren't used: you can
+ delete them. If you already did the manual disk steps from before (mkfs on
+ sda with label "opt", the /opt line in /etc/fstab, /etc/docker/daemon.json):
+ leave them. The script recognises that disk and keeps it.
+
+-------------------------------------------------------------------------------
+ B. PREVIEW — changes nothing
+-------------------------------------------------------------------------------
+   bash setup-server.sh check
+
+ Check the "Disk plan" says roughly:
+   System disk: grow the root volume (98G) by ~130 GiB ...   ← the 250 GB SSD
+   /opt: /dev/sda (489G ...) — empty, will be FORMATTED       ← 525 GB SSD
+         (or "already formatted for this" if you did the manual mkfs)
+   Storage pool: /dev/sdb (3.6T ...) — empty, will be FORMATTED  ← 4 TB HDD
+ and the "Model plan" shows your RAM and a sensible model.
+
+ If a disk is wrong or missing: lsblk -o NAME,SIZE,ROTA,TRAN,FSTYPE,LABEL,MODEL
+ then set it by hand (nano ai-box.conf — copy ai-box.conf.example first):
+   cp ai-box.conf.example ai-box.conf
+   nano ai-box.conf          # OPT_DISK=/dev/sda   POOL_DISK=/dev/sdb
+   bash setup-server.sh check
+
+-------------------------------------------------------------------------------
+ C. PHASE 1 — disks, drivers, system  (~20 min)
+-------------------------------------------------------------------------------
+   bash setup-server.sh
+
+ It shows the disk plan again and waits: type   yes   (lowercase).
+ At the end it checks the NVIDIA driver is ready for the next boot.
+   - "DO NOT REBOOT": don't. Send me the message.
+   - "Phase 1 done": answer Y to reboot (or type: reboot).
+
+-------------------------------------------------------------------------------
+ D. PHASE 2 — models, apps, Tailscale  (~30-90 min, mostly downloading)
+-------------------------------------------------------------------------------
+ Log back in as root, then:
+
+   bash /opt/ai-box/kit/setup-server.sh
+
+ (The kit was copied to /opt/ai-box/kit, so the USB stick isn't needed.)
+ It prints a Tailscale link: open it on your phone/PC and sign in. Then it
+ carries on by itself and ends with your URLs and keys.
+
+-------------------------------------------------------------------------------
+ E. FINISH
+-------------------------------------------------------------------------------
+ In the Tailscale admin console (login.tailscale.com/admin):
+   - DNS → enable MagicDNS, and enable HTTPS Certificates
+   - Machines → ai-box → … → Disable key expiry
+ Then on the server:
+
+   ai-box reconfigure        # only if phase 2 warned "tailscale serve failed"
+   ai-box doctor             # everything should be ✓
+   ai-box info               # your URLs and keys, any time
+
+ Open https://ai-box.<your-tailnet>.ts.net and create the FIRST account
+ right away — the first account becomes the admin.
+
+-------------------------------------------------------------------------------
+ IF ANYTHING STOPS WITH AN ERROR
+-------------------------------------------------------------------------------
+ It names the line and the log (/var/log/ai-box-setup.log). Every step is safe
+ to re-run: fix the cause and run the same command again. Or send me:
+   tail -50 /var/log/ai-box-setup.log
+   ai-box doctor
+===============================================================================

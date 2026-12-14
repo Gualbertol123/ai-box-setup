@@ -1,0 +1,60 @@
+# LiteLLM gateway — one OpenAI-compatible endpoint in front of every model.
+# Agents, workflows and the chat UI point here, each with its own virtual key
+# (sudo ai-box key add <name>), so each can be rate-limited and revoked alone.
+#
+# This file is a TEMPLATE: setup fills in __BIG_ALIAS__ / __FAST_ALIAS__ with
+# the models it chose and drops the "fast" block if that model is off. The live
+# copy is /opt/ai-box/litellm-config.yaml — edit that, then:
+#   sudo ai-box restart stack
+#
+# Model names agents can use:
+#   __BIG_ALIAS__ / __FAST_ALIAS__    the real models
+#   local-big / local-fast            stable aliases: survive a model swap,
+#                                     so prefer these in agent configs
+
+model_list:
+  # --- the big local model (strongest; GPU + RAM) ---
+  - model_name: __BIG_ALIAS__
+    litellm_params:
+      model: openai/__BIG_ALIAS__              # alias llama-server "big" advertises
+      api_base: http://host.docker.internal:8080/v1
+      api_key: os.environ/LLAMA_API_KEY
+    model_info:
+      supports_function_calling: true
+      supports_vision: true
+
+  # >>> fast  (removed by setup when the fast model is off)
+  # --- the small local model (CPU or 2nd GPU; for agents that fire often) ---
+  - model_name: __FAST_ALIAS__
+    litellm_params:
+      model: openai/__FAST_ALIAS__
+      api_base: http://host.docker.internal:8081/v1
+      api_key: os.environ/LLAMA_API_KEY
+    model_info:
+      supports_function_calling: true
+  # <<< fast
+
+  # --- OPTIONAL cloud model for bursts / hard tasks ---
+  # Put a real key in /opt/ai-box/stack.env as CLOUD_API_KEY, uncomment, and
+  # uncomment the matching fallbacks line below.
+  # - model_name: cloud-big
+  #   litellm_params:
+  #     model: anthropic/claude-sonnet-5-5
+  #     api_key: os.environ/CLOUD_API_KEY
+
+litellm_settings:
+  drop_params: true        # ignore params a local model doesn't support
+  num_retries: 1
+  request_timeout: 900     # a GTX 1080 can be slow on long prompts
+  telemetry: false
+  # fallbacks: [{"__BIG_ALIAS__": ["cloud-big"]}]
+
+router_settings:
+  routing_strategy: simple-shuffle
+  model_group_alias:
+    local-big: __BIG_ALIAS__
+    local-fast: __FAST_ALIAS__
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL

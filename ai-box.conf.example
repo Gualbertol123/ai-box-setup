@@ -1,0 +1,117 @@
+# ai-box.conf — settings for setup-server.sh and the `ai-box` command.
+#
+# Copy to ai-box.conf (next to setup-server.sh) BEFORE the first run if you
+# want to change anything. Everything has a sensible default, so you don't
+# need this file at all for a normal install.
+#
+# After install the live copy is /etc/ai-box/ai-box.conf. To change a setting
+# later: edit that file, then run   sudo ai-box reconfigure
+#
+# Any setting can also be given on the command line for one run, e.g.
+#   sudo MODEL_PROFILE=medium bash setup-server.sh
+
+# ----------------------------------------------------------------- disks ----
+# Phase 1 starts by showing a disk plan and asks you to type "yes" before it
+# touches anything. Preview it any time:  sudo bash setup-server.sh check
+#
+# OPT_DISK: a second SSD for /opt — models, llama.cpp, the app stack and all
+#   Docker images/volumes. auto = the biggest EMPTY internal SSD (or one
+#   already formatted for this, e.g. by an earlier  mkfs.ext4 -L opt).
+#   Or a device (/dev/sda) — it will be ERASED; or none.
+OPT_DISK=auto
+# POOL_DISK: a big HDD for /srv/data, the SSD+HDD storage pool (see README).
+#   auto = the biggest EMPTY internal HDD. Or a device, or none.
+POOL_DISK=auto
+# GROW_ROOT: Ubuntu's installer gives the root volume only 100 GB of the
+#   system disk. auto = grow it into the unused rest (safe, online). Or no.
+GROW_ROOT=auto
+# Disks with data on them, USB sticks and the system disk are never picked by
+# "auto". Unattended runs need DISKS_CONFIRM=yes on the command line.
+
+# ---------------------------------------------------------------- models ----
+# Which size of the big model to run. "auto" picks from the RAM in the box:
+#   xl      Qwen4-35B-A3B UD-Q4_K_XL  (36 GB)  needs ~60 GB RAM   best quality
+#   large   Qwen4-35B-A3B UD-IQ4_XS   (32 GB)  needs ~44 GB RAM
+#   medium  Qwen4-35B-A3B UD-IQ3_XXS  (29 GB)  needs ~30 GB RAM   (32 GB boxes)
+#   small   Qwen3.5-9B    Q4_K_M      (6 GB)   runs fully on the GPU, any RAM
+#   custom  use BIG_REPO / BIG_QUANT / BIG_ALIAS below
+# The GPU holds as much of the model as fits; the rest stays in RAM.
+MODEL_PROFILE=auto
+
+# Only for MODEL_PROFILE=custom. BIG_QUANT is the quant name as it appears in
+# the file names on Hugging Face (e.g. UD-IQ4_XS, Q4_K_M).
+BIG_REPO=""
+BIG_QUANT=""
+BIG_ALIAS=""
+BIG_SIZE_GB=""          # rough file size, used for the disk-space check
+
+# The second, small model for agents that fire often. It runs on the CPU (or
+# on a second, smaller NVIDIA card if you have one), so it never takes VRAM
+# from the big model. auto = on when there is enough RAM for both.
+FAST_ENABLE=auto        # auto | yes | no
+FAST_REPO="unsloth/Qwen3.5-9B-GGUF"
+FAST_QUANT="Q4_K_M"
+FAST_ALIAS="qwen3.5-9b"
+
+# Context window (tokens). The big model's pool is shared by its parallel
+# slots, so one busy Claude Code session can use most of it.
+BIG_CTX=131072
+BIG_PARALLEL=2
+FAST_CTX=32768
+FAST_PARALLEL=4
+
+# Let the big model read images (Open WebUI uploads, screenshots in Claude
+# Code). The vision part runs on the CPU so it doesn't take VRAM.
+BIG_VISION=yes
+
+# Extra llama-server flags, appended as-is (advanced).
+BIG_EXTRA_ARGS=""
+FAST_EXTRA_ARGS=""
+
+# Hugging Face token: only needed for gated/private models.
+HF_TOKEN=""
+
+# llama.cpp version to build. auto = the newest release at install time,
+# then kept until you run `sudo ai-box update llama`. Or pin one: b13259
+LLAMA_REF=auto
+
+# Optional GPU power cap in watts (GTX 1080 default 180). Lower = cooler and
+# quieter for a small speed cost. Empty = leave the default.
+GPU_POWER_LIMIT=""
+
+# --------------------------------------------------------------- network ----
+TS_HOSTNAME=ai-box
+# A Tailscale auth key (tskey-auth-...) lets setup join your tailnet without
+# opening a login link. Leave empty to log in with the link it prints.
+TS_AUTHKEY=""
+
+# Publish the LiteLLM gateway to your tailnet at https://<box>:8443 so agents on
+# other machines can use it with their own keys. no = localhost only.
+EXPOSE_GATEWAY=yes
+
+# SSH from your home LAN (besides Tailscale). auto = allowed only if you run
+# setup over an SSH session from the LAN (so the firewall doesn't cut you off).
+ALLOW_LAN_SSH=auto      # auto | yes | no
+
+# Private subnet for the Docker stack. The firewall lets only this subnet
+# (LiteLLM) reach the model ports from inside the box. Change only if it
+# clashes with your LAN.
+DOCKER_SUBNET=172.30.0.0/24
+
+# Timezone for n8n schedules and logs. auto = the system timezone.
+TZ=auto
+
+# --------------------------------------------------------------- backups ----
+# Nightly backup of the chat/workflow data, LiteLLM keys and all secrets.
+# auto = /srv/data/backups if setup-storage.sh built the pool, else
+# /var/backups/ai-box. Copy backups OFF the box too (they hold your secrets).
+BACKUP_DIR=auto
+BACKUP_KEEP=7           # how many nightly backups to keep
+BACKUP_TIME=03:00
+
+# ---------------------------------------------------------------- updates ---
+# Security updates install automatically, EXCEPT the kernel and the NVIDIA
+# driver: those move together only when you run `sudo ai-box update`, which
+# checks the driver is ready for the new kernel before telling you to reboot.
+# Reboot automatically after updates that need it? no, or a time like 04:30.
+AUTO_REBOOT=no
