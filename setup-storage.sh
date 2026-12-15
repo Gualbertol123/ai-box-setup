@@ -90,8 +90,8 @@ else
 
   say "Partitioning and formatting $HDD (ext4)"
   wipefs -a "$HDD"
-  parted -s "$HDD" mklabel gpt
-  parted -s "$HDD" mkpart aibox-hdd ext4 0% 100%
+  parted -s -a optimal "$HDD" mklabel gpt
+  parted -s -a optimal "$HDD" mkpart aibox-hdd ext4 0% 100%
   partprobe "$HDD"; udevadm settle
   part="$(lsblk -nrpo NAME,TYPE "$HDD" | awk '$2=="part"{print $1}' | head -n1)"
   [[ -b "$part" ]] || die "The new partition didn't appear."

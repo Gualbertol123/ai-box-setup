@@ -55,28 +55,37 @@ INSTALL (at the server's own keyboard)
      has one, otherwise into the GTX 1080. Use Ethernet.
   1. Install Ubuntu Server 24.04. Hostname: ai-box. Tick "Install OpenSSH
      server". Do NOT tick "third-party drivers" — the script installs them.
-  2. Copy this folder to the server (USB stick), e.g. to ~/ai-box-setup.
+  2. Get this kit onto the server:
+       git clone https://github.com/Gualbertol123/ai-box-setup.git
      Optional: copy ai-box.conf.example to ai-box.conf and edit it.
-     Optional: make a Tailscale auth key and put it in TS_AUTHKEY.
+     Optional: make a Tailscale auth key and put it in TS_AUTHKEY (then
+     nothing at all needs you after the start).
      Preview:  sudo bash setup-server.sh check     (disk plan + model plan)
-  3. sudo bash setup-server.sh            # phase 1: disks, drivers, system
-     It first shows the DISK PLAN (grow root, /opt on the 2nd SSD, the HDD
-     pool) and waits for you to type "yes". Nothing is touched before that.
-     It ends by PROVING the NVIDIA driver is ready for the kernel you'll boot.
-     If it says "DO NOT REBOOT", don't — read the message, fix, re-run.
-  4. Reboot (it offers to).
-  5. sudo bash /opt/ai-box/kit/setup-server.sh   # phase 2 (~30-90 min, mostly
-                                                 # the model download)
-     It asks you to open a Tailscale login link (unless TS_AUTHKEY is set).
-  6. It prints your URLs and keys (saved; reprint any time: sudo ai-box info).
-  7. In the Tailscale admin console:
+  3. sudo bash setup-server.sh
+     It lists every disk except the system disk. Disks that aren't empty can
+     be wiped (type ERASE); the SSD becomes /opt, the HDD the storage pool,
+     each with a GPT table and one aligned partition. Then type "yes".
+  4. From there it runs by itself, rebooting as needed:
+       phase 1  disks, system, NVIDIA driver (proved ready before rebooting)
+       phase 2  llama.cpp, models, apps, Tailscale, firewall, backups
+       phase 3  a test reboot, then final checks
+                -> /root/ai-box-setup-report.txt
+     ai-box-setup.service resumes it after every boot and prints to the
+     screen; the login screen shows the current state. A failed step is
+     retried twice, then it stops (no reboot loop).
+     Tailscale: a sign-in link + QR code appears on screen in phase 2. If
+     nobody signs in within TS_WAIT_MIN minutes, setup finishes without it
+     and completes Tailscale by itself once you sign in.
+     Follow along:  sudo ai-box setup-log   ·   sudo ai-box setup-status
+  5. In the Tailscale admin console:
        - DNS: enable MagicDNS and HTTPS Certificates (needed for the https URLs)
        - Machines → ai-box → Disable key expiry
-     then:  sudo ai-box reconfigure   (if step 5 warned about "serve")
-  8. sudo ai-box doctor   — everything should be ✓.
+     then:  sudo ai-box reconfigure   (if the report warned about HTTPS)
+  6. sudo ai-box doctor   — everything should be ✓.
 
   Every step is safe to re-run. A failed run tells you the line and the log
-  (/var/log/ai-box-setup.log); fix the cause and run the same command again.
+  (/var/log/ai-box-setup.log); fix the cause and run  sudo bash
+  setup-server.sh  again: it carries on where it stopped.
 
 -------------------------------------------------------------------------------
 USING IT

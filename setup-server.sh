@@ -3,13 +3,16 @@
 # (built for a GTX 1080 / Pascal) into a private, multi-user AI platform,
 # reachable only over Tailscale.
 #
-#   sudo bash setup-server.sh            run the next phase (1, then 2)
-#   sudo bash setup-server.sh check      preflight + model plan, changes nothing
-#   sudo bash setup-server.sh phase1     force a phase
+#   sudo bash setup-server.sh            start: asks once, then runs by itself
+#                                        through every reboot to a checked finish
+#   sudo bash setup-server.sh check      disk + model plan, changes nothing
+#   sudo bash setup-server.sh wipe-disks erase every disk except the system disk
+#   sudo bash setup-server.sh phase1     force a phase (manual use)
 #   sudo bash setup-server.sh phase2     (also: re-apply config after edits)
 #
-# Phase 1: system, NVIDIA driver 580, CUDA 12.9, Docker, Cockpit. Then reboot.
+# Phase 1: disks, system, NVIDIA driver 580, CUDA 12.9, Docker, Cockpit. Reboot.
 # Phase 2: llama.cpp, models, the app stack, Tailscale, firewall, backups.
+# Phase 3: a test reboot, then final checks -> /root/ai-box-setup-report.txt
 #
 # Settings: ai-box.conf next to this script (see ai-box.conf.example), or after
 # install /etc/ai-box/ai-box.conf. Every step is safe to re-run.
@@ -57,7 +60,7 @@ retry() {
   done
   return 1
 }
-apt_get() { retry 3 apt-get "$@"; }
+apt_get() { retry 3 apt-get -o DPkg::Lock::Timeout=900 "$@"; }
 yesish()  { [[ "${1,,}" =~ ^(y|yes|on|true|1)$ ]]; }
 
 [[ $EUID -eq 0 ]] || { echo "Run with sudo:  sudo bash $0 ${*:-}"; exit 1; }
@@ -72,7 +75,7 @@ KNOBS=(MODEL_PROFILE BIG_REPO BIG_QUANT BIG_ALIAS BIG_SIZE_GB FAST_ENABLE FAST_R
   FAST_QUANT FAST_ALIAS BIG_CTX BIG_PARALLEL FAST_CTX FAST_PARALLEL BIG_VISION
   BIG_EXTRA_ARGS FAST_EXTRA_ARGS HF_TOKEN LLAMA_REF GPU_POWER_LIMIT TS_HOSTNAME
   TS_AUTHKEY EXPOSE_GATEWAY ALLOW_LAN_SSH DOCKER_SUBNET TZ BACKUP_DIR BACKUP_KEEP
-  BACKUP_TIME AUTO_REBOOT OPT_DISK POOL_DISK GROW_ROOT)
+  BACKUP_TIME AUTO_REBOOT OPT_DISK POOL_DISK GROW_ROOT TS_WAIT_MIN FINAL_REBOOT_TEST)
 declare -A CLI_OVERRIDE=()
 for v in "${KNOBS[@]}"; do [[ -n "${!v+x}" ]] && CLI_OVERRIDE[$v]="${!v}"; done
 
@@ -85,6 +88,7 @@ load_config() {
   TS_HOSTNAME=ai-box TS_AUTHKEY="" EXPOSE_GATEWAY=yes ALLOW_LAN_SSH=auto
   DOCKER_SUBNET=172.30.0.0/24 TZ=auto BACKUP_DIR=auto BACKUP_KEEP=7 BACKUP_TIME=03:00
   AUTO_REBOOT=no OPT_DISK=auto POOL_DISK=auto GROW_ROOT=auto
+  TS_WAIT_MIN=30 FINAL_REBOOT_TEST=yes
 
   # A conf next to the script is the newest intent: install it as the live copy.
   local kit_conf="$SCRIPT_DIR/ai-box.conf"
@@ -241,7 +245,7 @@ label_in() { local x; for x in $2; do [[ "$1" == "$x" ]] && return 0; done; retu
 # Internal whole disks that aren't the system disk. $1 = 0 SSD | 1 HDD, $2 = min GiB
 candidate_disks() {
   local sys; sys="$(system_disks)"
-  lsblk -dnpo NAME,TYPE,RM,TRAN,ROTA | while read -r n t rm tran rota; do
+  lsblk -dnpo NAME,TYPE,RM,ROTA,TRAN | while read -r n t rm rota tran; do
     [[ "$t" == disk && "$rm" == 0 && "$tran" != usb ]] || continue
     [[ "$n" == /dev/zram* || "$n" == /dev/loop* ]] && continue
     grep -qx "$n" <<<"$sys" && continue
@@ -374,9 +378,14 @@ setup_opt_disk() {
   local dev="$D_OPT"
   case "$D_OPT_ACT" in
     format|erase)
-      say "Formatting $dev for /opt"
+      say "Partitioning $dev (GPT, one aligned partition) and formatting it for /opt"
       wipefs -a "$dev"
-      mkfs.ext4 -F -m 1 -L aibox-opt "$dev"
+      parted -s -a optimal "$dev" mklabel gpt mkpart aibox-opt ext4 0% 100%
+      partprobe "$dev" 2>/dev/null || true; udevadm settle
+      local part; part="$(lsblk -lnpo NAME,TYPE "$dev" | awk '$2=="part" {print $1; exit}')"
+      [[ -n "$part" ]] || die "The new partition on $dev didn't appear."
+      parted -s "$dev" align-check optimal 1 >/dev/null || warn "Partition 1 on $dev isn't optimally aligned."
+      mkfs.ext4 -F -m 1 -L aibox-opt "$part"
       udevadm settle ;;
     reuse) say "Using $dev for /opt (its contents are kept)" ;;
     *) return 0 ;;
@@ -403,6 +412,7 @@ setup_opt_disk() {
   systemctl daemon-reload
   mount /opt
   mountpoint -q /opt || die "/opt didn't mount."
+  systemctl enable --now fstrim.timer >/dev/null 2>&1 || true   # weekly TRIM for the SSDs
   ok "/opt is on $fsdev ($(df -h --output=size /opt | tail -1 | tr -d ' '))"
 }
 
@@ -501,6 +511,7 @@ phase1() {
   preflight
   apt_get update
   prepare_disks
+  install_kit_and_cli
   say "Updating the system (a newer kernel may arrive — that's expected)"
   apt_get -y -o Dpkg::Options::=--force-confold full-upgrade
 
@@ -508,7 +519,7 @@ phase1() {
   grep -qi 'AuthenticAMD' /proc/cpuinfo && ucode=amd64-microcode
   apt_get install -y build-essential cmake git curl wget ca-certificates gnupg jq \
     pciutils mokutil ufw unattended-upgrades python3-venv libcurl4-openssl-dev libssl-dev \
-    fail2ban fwupd ethtool lm-sensors smartmontools htop nvtop bsdextrautils "$ucode"
+    fail2ban fwupd ethtool lm-sensors smartmontools htop nvtop bsdextrautils qrencode "$ucode"
   # Cockpit WITHOUT its recommends: they pull in NetworkManager, which fights
   # Ubuntu Server's netplan/networkd and can stall boot.
   apt_get install -y --no-install-recommends cockpit cockpit-ws cockpit-system \
@@ -606,6 +617,7 @@ EOF
   touch "$STATE_DIR/phase1-done"
   save_state PHASE 1
   say "Phase 1 done."
+  [[ -n "${AUTONOMOUS:-}" ]] && auto_reboot "phase 1 is done; phase 2 starts by itself after the reboot"
   cat <<EOF
 
   Next:  sudo reboot
@@ -705,6 +717,19 @@ EOF
 # ================================================================= PHASE 2 ====
 check_gpu() {
   say "Checking the GPU driver"
+  nvidia-smi >/dev/null 2>&1 || { modprobe nvidia 2>/dev/null || true; sleep 2; }
+  if ! nvidia-smi >/dev/null 2>&1 && [[ -n "${AUTONOMOUS:-}" ]]; then
+    local run def; run="$(uname -r)"; def="$(default_kernel)"
+    if [[ "$run" != "$def" ]] && kernel_has_nvidia "$def"; then
+      auto_reboot "the GPU driver is in kernel $def, which isn't the one running"
+    fi
+    if ! kernel_has_nvidia "$run"; then
+      warn "Kernel $run has no nvidia module: reinstalling the driver"
+      install_driver_prebuilt || true
+      kernel_has_nvidia "$run" || install_driver_dkms
+      kernel_has_nvidia "$run" && auto_reboot "the GPU driver was repaired"
+    fi
+  fi
   if ! nvidia-smi >/dev/null 2>&1; then
     lsmod | grep -q '^nvidia ' || warn "The nvidia module isn't loaded (kernel $(uname -r))."
     journalctl -k -b --no-pager 2>/dev/null | grep -iE 'nvidia|nvrm' | tail -15 || true
@@ -1081,12 +1106,21 @@ setup_tailscale() {
   if ! ts_running; then
     if [[ -n "$TS_AUTHKEY" ]]; then
       tailscale up --hostname="$TS_HOSTNAME" --auth-key="$TS_AUTHKEY"
-    else
+    elif [[ -t 0 && -z "${AUTONOMOUS:-}" ]]; then
       echo "    Open the link below on any device and sign in (waits until you do):"
       tailscale up --hostname="$TS_HOSTNAME"
+    elif ! ts_wait_login; then
+      save_state TS_PENDING yes
+      install_ts_finish_timer
+      warn "Nobody has signed in to Tailscale yet. Setup carries on without it.
+    The link stays on the login screen; once you sign in, the rest is done by itself."
+      FQDN=""
+      return 0
     fi
   fi
   ts_running || die "Tailscale is not connected. Run: sudo tailscale up --hostname=$TS_HOSTNAME"
+  save_state TS_PENDING no
+  rm -f "$STATE_DIR/ts-url"
   tailscale set --auto-update=true 2>/dev/null || true
   FQDN="$(tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//')"
   save_state FQDN "$FQDN"
@@ -1170,13 +1204,16 @@ configure_firewall() {
     yes|on|true|1) want_lan=yes ;;
     auto)
       # Running over SSH from the LAN? Don't lock ourselves out.
-      local client="${SSH_CONNECTION%% *}"
+      local client="${SSH_CONNECTION:-}"; client="${client%% *}"
       if [[ -n "$client" && "$client" != 100.* && -n "$lan" ]] && \
          python3 -c "import ipaddress,sys; sys.exit(0 if ipaddress.ip_address('$client') in ipaddress.ip_network('$lan') else 1)" 2>/dev/null; then
         want_lan=yes; warn "You're connected over SSH from the LAN ($client): keeping SSH open to $lan.
     To close it later: set ALLOW_LAN_SSH=no in $CONF and run sudo ai-box reconfigure"
       fi ;;
   esac
+  if [[ "$want_lan" == no ]] && ! ts_running; then
+    want_lan=yes; warn "Tailscale isn't connected yet: SSH stays open to $lan until it is."
+  fi
   if [[ "$want_lan" == yes && -n "$lan" ]]; then
     ufw allow from "$lan" to any port 22 proto tcp comment 'SSH from LAN' >/dev/null
   else
@@ -1262,6 +1299,7 @@ print_summary() {
   local u="${SUDO_USER:-you}"
   local slot_ctx=$((BIG_CTX / BIG_PARALLEL))
   local out="/root/ai-box-access.txt"
+  local FQDN="${FQDN:-ai-box.YOUR-TAILNET.ts.net (after the Tailscale sign-in)}"
   umask 077
   cat >"$out" <<EOF
 ai-box — access details (root-only file; also: sudo ai-box info)
@@ -1328,20 +1366,557 @@ phase2() {
   print_summary
 }
 
+# ============================================================ AUTONOMOUS ====
+# One command at the keyboard starts everything:  sudo bash setup-server.sh
+#   1. shows every disk, offers to ERASE the non-empty ones (never the system
+#      disk or a USB stick), shows the plan, asks for "yes" once;
+#   2. runs phase 1 on screen, then reboots by itself;
+#   3. after each boot, ai-box-setup.service carries on where it stopped
+#      (phase 2, then a test reboot, then the final checks), printing to the
+#      screen, retrying a failed step up to $MAX_ATTEMPTS times;
+#   4. ends with a pass/fail report: /root/ai-box-setup-report.txt
+# The login screen always shows the current state (/etc/issue.d/ai-box.issue).
+
+RESUME_UNIT=/etc/systemd/system/ai-box-setup.service
+ISSUE_FILE=/etc/issue.d/ai-box.issue
+REPORT=/root/ai-box-setup-report.txt
+MAX_ATTEMPTS=3
+MAX_REBOOTS=5
+
+take_lock() {
+  exec 9>/run/ai-box-setup.lock
+  flock -n 9 || die "Setup is already running. Watch it with:  sudo ai-box setup-log"
+}
+
+# set_status STATE message — for the login screen, motd and `ai-box setup-status`
+set_status() {
+  local st="$1"; shift
+  printf '%s\t%s\t%s\n' "$(date '+%F %T')" "$st" "$*" >"$STATE_DIR/status"
+  local url=""; [[ -f "$STATE_DIR/ts-url" ]] && url="$(cat "$STATE_DIR/ts-url")"
+  mkdir -p "$(dirname "$ISSUE_FILE")"
+  {
+    echo "ai-box setup: $st - $*"
+    [[ -n "$url" ]] && echo "Tailscale sign-in (open it on your phone): $url"
+    [[ "$st" != READY ]] && echo "Watch it: log in, then run  sudo ai-box setup-log"
+    echo
+  } | sed 's/\\/\\\\/g' >"$ISSUE_FILE"
+  agetty --reload >/dev/null 2>&1 || true
+}
+
+auto_reboot() {  # auto_reboot "why"
+  local r; r="$(state_get AUTO_REBOOTS)"; r=$(( ${r:-0} + 1 ))
+  ((r <= MAX_REBOOTS)) || die "Already rebooted automatically $MAX_REBOOTS times; stopping so it can't loop. See $LOG"
+  save_state AUTO_REBOOTS "$r"
+  rm -f "$STATE_DIR/attempts"
+  set_status RUNNING "rebooting: $1"
+  say "Rebooting in 15 seconds: $1"
+  echo "    Setup continues by itself after the reboot and shows its progress on this screen."
+  AUTO_REBOOTING=1
+  sleep 15; sync
+  systemctl reboot
+  exit 0
+}
+
+install_resume_unit() {
+  cat >/usr/local/sbin/ai-box-setup-resume <<EOF
+#!/bin/sh
+# Started at boot by ai-box-setup.service until setup is complete.
+s="$KIT_DIR/setup-server.sh"
+[ -f "\$s" ] || s="$SELF"
+exec /bin/bash "\$s" resume
+EOF
+  chmod 755 /usr/local/sbin/ai-box-setup-resume
+  cat >"$RESUME_UNIT" <<EOF
+[Unit]
+Description=ai-box setup (carries on after each reboot until done)
+After=network-online.target local-fs.target
+Wants=network-online.target
+ConditionPathExists=!$STATE_DIR/setup-complete
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/ai-box-setup-resume
+Restart=on-failure
+RestartSec=120
+TimeoutStartSec=infinity
+StandardOutput=journal+console
+StandardError=journal+console
+Environment=HOME=/root
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable ai-box-setup.service >/dev/null 2>&1
+}
+
+finish_resume_unit() {
+  touch "$STATE_DIR/setup-complete"
+  systemctl disable ai-box-setup.service >/dev/null 2>&1 || true
+  rm -f "$STATE_DIR/attempts"
+}
+
+wait_for_network() {
+  local i
+  for i in $(seq 1 60); do
+    getent hosts archive.ubuntu.com >/dev/null && return 0
+    ((i == 1)) && echo "    waiting for the network..."
+    sleep 5
+  done
+  return 1
+}
+
+# ---- disks: everything except the system disk and USB sticks ----
+other_disks() {
+  local sys; sys="$(system_disks)"
+  lsblk -dnpo NAME,TYPE,RM,ROTA,TRAN | while read -r n t rm _ tran; do
+    [[ "$t" == disk && "$rm" == 0 && "$tran" != usb ]] || continue
+    [[ "$n" == /dev/zram* || "$n" == /dev/loop* || "$n" == /dev/sr* ]] && continue
+    grep -qx "$n" <<<"$sys" && continue
+    echo "$n"
+  done
+}
+
+# Non-empty, unmounted disks that can be wiped -> WIPE_LIST; notes for the rest.
+find_wipeable() {
+  WIPE_LIST=()
+  local d
+  for d in $(other_disks); do
+    if lsblk -nro MOUNTPOINTS "$d" | grep -q .; then
+      echo "    (left alone: $d ($(disk_desc "$d")) is mounted at $(lsblk -nro MOUNTPOINTS "$d" | grep . | paste -sd' '))"
+      continue
+    fi
+    disk_blank "$d" || WIPE_LIST+=("$d")
+  done
+}
+
+wipe_disk() {  # erase partitions, LVM/RAID/LUKS signatures and the partition table
+  local d="$1" p u root_vg ids
+  root_vg="$(lvs --noheadings -o vg_uuid "$(findmnt -no SOURCE /)" 2>/dev/null | tr -d ' ' || true)"
+  ids="$(for p in $(lsblk -lnpo NAME "$d"); do
+    printf '%s %s\n' "$(blkid -p -s UUID -o value "$p" 2>/dev/null || true)" "$(blkid -p -s LABEL -o value "$p" 2>/dev/null || true)"
+  done)"
+  for p in $(lsblk -lnpo NAME "$d" | tac); do swapoff "$p" 2>/dev/null || true; done
+  for p in $(lsblk -lnpo NAME "$d"); do
+    u="$(pvs --noheadings -o vg_uuid "$p" 2>/dev/null | tr -d ' ' || true)"
+    [[ -z "$u" ]] && continue
+    [[ -n "$root_vg" && "$u" == "$root_vg" ]] && die "$d belongs to the system's volume group. Not wiping it."
+    vgchange -an --select "vg_uuid=$u" >/dev/null 2>&1 || true
+  done
+  if command -v mdadm >/dev/null; then
+    for p in $(lsblk -lnpo NAME,TYPE "$d" | awk '$2 ~ /^raid/ {print $1}' | sort -u); do mdadm --stop "$p" >/dev/null 2>&1 || true; done
+  fi
+  for p in $(lsblk -lnpo NAME,TYPE "$d" | awk '$2=="crypt" {print $1}'); do cryptsetup close "$p" 2>/dev/null || true; done
+  udevadm settle
+  for p in $(lsblk -lnpo NAME,TYPE "$d" | awk '$2=="part" {print $1}' | tac); do wipefs -aq "$p" 2>/dev/null || true; done
+  wipefs -aq "$d"
+  partprobe "$d" 2>/dev/null || true
+  udevadm settle
+  # forget fstab lines that pointed at what was on this disk
+  local id kept=0
+  while read -r uu ll; do
+    for id in ${uu:+UUID=$uu} ${ll:+LABEL=$ll}; do
+      if grep -q "^[[:space:]]*${id}[[:space:]]" /etc/fstab; then
+        ((kept)) || cp -a /etc/fstab "/etc/fstab.ai-box.$(date +%Y%m%d%H%M%S)"; kept=1
+        local rest; rest="$(grep -v "^[[:space:]]*${id}[[:space:]]" /etc/fstab || true)"
+        printf '%s\n' "$rest" >/etc/fstab
+      fi
+    done
+  done <<<"$ids"
+  systemctl daemon-reload
+  disk_blank "$d" || die "Couldn't wipe $d completely. Look at: lsblk $d ; wipefs -n $d"
+  ok "wiped $d ($(disk_desc "$d"))"
+}
+
+show_disks() {
+  echo
+  lsblk -e7 -o NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINTS,MODEL | sed 's/^/    /'
+  echo "    System disk (never touched): $(system_disks | paste -sd' ')"
+}
+
+# Ask to wipe; returns 0 if wiped or nothing to wipe, 1 if the user said no.
+offer_wipe() {
+  find_wipeable
+  ((${#WIPE_LIST[@]})) || return 0
+  local d a=""
+  echo
+  printf '    \033[1;33mThese disks are not empty. Setup can ERASE them and use them:\033[0m\n'
+  for d in "${WIPE_LIST[@]}"; do echo "      $d  $(disk_desc "$d")  ($(lsblk -nrpo FSTYPE,LABEL "$d" | grep -v '^ *$' | paste -sd' ' | cut -c1-60))"; done
+  echo
+  read -r -p "Type ERASE to wipe them (anything else keeps them as they are): " a || true
+  [[ "$a" == ERASE ]] || { echo "    Kept. Disks with data on them won't be used."; return 1; }
+  for d in "${WIPE_LIST[@]}"; do wipe_disk "$d"; done
+}
+
+wipe_disks_mode() {
+  [[ -t 0 ]] || die "Run this at the keyboard."
+  say "Disks"
+  show_disks
+  offer_wipe || true
+  find_wipeable
+  ((${#WIPE_LIST[@]})) || ok "Every disk except the system disk is empty."
+}
+
+# ---- the start, at the keyboard ----
+start_autonomous() {
+  [[ -t 0 ]] || die "Start the setup at the keyboard:  sudo bash $SELF"
+  preflight
+  if [[ ! -f "$STATE_DIR/phase1-done" ]]; then
+    apt-get install -y -qq lvm2 rsync parted jq >/dev/null 2>&1 || true
+    say "Disks"
+    show_disks
+    offer_wipe || true
+    plan_disks
+    say "Disk plan"; print_disk_plan
+  fi
+  plan_models
+  say "Model plan"; print_plan
+  cat <<EOF
+
+    From here the setup runs by itself (about 1-3 hours, mostly the ~${P_BIG_GB} GB
+    model download and the llama.cpp build). It reboots on its own: twice
+    normally, once more to prove everything starts by itself. Progress shows
+    on this screen. One thing needs you later: a Tailscale sign-in link
+    (and QR code) appears on screen during phase 2. Open it on your phone.
+EOF
+  local a=""
+  echo
+  read -r -p "Start? Type yes: " a || true
+  [[ "$a" == yes ]] || die "Not started; nothing changed."
+  export DISKS_CONFIRM=yes
+  save_state DISKS_CONFIRMED yes
+  save_state AUTO_REBOOTS 0
+  rm -f "$STATE_DIR/attempts"
+  install_resume_unit
+  AUTONOMOUS=1
+  run_stages
+}
+
+# ---- after each boot ----
+resume_exit() {
+  local rc="$1" n
+  [[ -n "${AUTO_REBOOTING:-}" ]] && return 0
+  ((rc == 0)) && return 0
+  n="$(cat "$STATE_DIR/attempts" 2>/dev/null || echo 1)"
+  if ((n >= MAX_ATTEMPTS)); then
+    set_status FAILED "stopped after $n tries. Log: $LOG . Fix the cause, then run: sudo bash $KIT_DIR/setup-server.sh"
+    printf '\n\033[1;31mXX  Setup stopped after %s tries. Last lines of the log are above; full log: %s\033[0m\n' "$n" "$LOG"
+    systemctl disable ai-box-setup.service >/dev/null 2>&1 || true
+    exit 0   # no more automatic restarts
+  fi
+  set_status RETRYING "try $n of $MAX_ATTEMPTS failed; trying again in 2 minutes (log: $LOG)"
+}
+
+resume() {
+  AUTONOMOUS=1
+  DISKS_CONFIRM="$(state_get DISKS_CONFIRMED)"; export DISKS_CONFIRM
+  trap 'resume_exit $?' EXIT
+  local n; n="$(cat "$STATE_DIR/attempts" 2>/dev/null || echo 0)"; n=$((n + 1))
+  echo "$n" >"$STATE_DIR/attempts"
+  printf '\n\033[1;34m==> ai-box setup carries on (try %s of %s). Full log: %s\033[0m\n' "$n" "$MAX_ATTEMPTS" "$LOG"
+  wait_for_network || die "No network. Check the cable."
+  run_stages
+}
+
+run_stages() {
+  if [[ ! -f "$STATE_DIR/phase1-done" ]]; then
+    set_status RUNNING "phase 1 of 3: system updates, NVIDIA driver, Docker"
+    phase1                       # ends with a reboot
+  elif [[ ! -f "$STATE_DIR/phase2-done" ]]; then
+    set_status RUNNING "phase 2 of 3: llama.cpp, model download, apps, Tailscale"
+    phase2
+    rm -f "$STATE_DIR/attempts"
+    if yesish "$FINAL_REBOOT_TEST" && [[ ! -f "$STATE_DIR/reboot-tested" ]]; then
+      touch "$STATE_DIR/reboot-tested"
+      auto_reboot "checking that everything starts by itself after a restart"
+    fi
+    final_stage
+  else
+    final_stage
+  fi
+}
+
+load_runtime_from_state() {
+  LKEY="$(state_get LLAMA_API_KEY)"
+  P_BIG_ALIAS="$(state_get BIG_ALIAS)"
+  P_FAST="$(state_get FAST_ENABLED)"; P_FAST="${P_FAST:-no}"
+  WOL_MAC="$(state_get WOL_MAC)"
+  FQDN="$(state_get FQDN)"
+  [[ "$(state_get TS_PENDING)" == yes ]] && FQDN=""
+  return 0
+}
+
+final_stage() {
+  set_status RUNNING "phase 3 of 3: final checks"
+  load_runtime_from_state
+  final_checks
+  if ((CHK_FAIL == 0)); then
+    finish_resume_unit
+    print_summary
+    local m="ready. $CHK_PASS checks passed"
+    ((CHK_WARN)) && m+=", $CHK_WARN warnings"
+    if [[ "$(state_get TS_PENDING)" == yes ]]; then m+=". Still needed: sign in to Tailscale"; elif [[ -n "$FQDN" ]]; then m+=". https://$FQDN"; fi
+    set_status READY "$m. Report: $REPORT"
+    say "Setup complete: $CHK_PASS checks passed$( ((CHK_WARN)) && echo ", $CHK_WARN warnings"). Report: $REPORT"
+  else
+    die "$CHK_FAIL check(s) failed (marked ✗ above). Report: $REPORT"
+  fi
+}
+
+# ---- final checks ----
+CHK_PASS=0 CHK_FAIL=0 CHK_WARN=0 CHK_LINES=""
+_chk() {  # _chk LEVEL "name" "hint" cmd...   LEVEL = fail | warn
+  local lvl="$1" name="$2" hint="$3"; shift 3
+  if "$@" >/dev/null 2>&1; then
+    printf '    \033[32m✓\033[0m %s\n' "$name"
+    CHK_PASS=$((CHK_PASS + 1)); CHK_LINES+="PASS  $name"$'\n'
+  elif [[ "$lvl" == warn ]]; then
+    printf '    \033[33m!\033[0m %s\n      -> %s\n' "$name" "$hint"
+    CHK_WARN=$((CHK_WARN + 1)); CHK_LINES+="WARN  $name   -> $hint"$'\n'
+  else
+    printf '    \033[31m✗ %s\033[0m\n      -> %s\n' "$name" "$hint"
+    CHK_FAIL=$((CHK_FAIL + 1)); CHK_LINES+="FAIL  $name   -> $hint"$'\n'
+  fi
+}
+chk()      { _chk fail "$@"; }
+chk_warn() { _chk warn "$@"; }
+
+t_gpu()         { nvidia-smi -L | grep -q '^GPU'; }
+t_driver()      { nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | grep -q "^$NV_BRANCH\."; }
+t_next_kernel() { kernel_has_nvidia "$(default_kernel)"; }
+t_cuda()        { [[ -x "$CUDA_HOME/bin/nvcc" ]]; }
+t_opt()         { mountpoint -q /opt && [[ "$(findmnt -no UUID /opt)" == "$(state_get OPT_UUID)" ]]; }
+t_docker_root() { [[ "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" == /opt/docker ]]; }
+t_pool()        { mountpoint -q /srv/data && touch /srv/data/.ai-box-test && rm -f /srv/data/.ai-box-test; }
+t_space()       { (($(free_gib /) >= 10)) && { ! mountpoint -q /opt || (($(free_gib /opt) >= 20)); }; }
+t_svc()         { systemctl is-active --quiet "$1"; }
+t_health()      { curl -sf --max-time 10 "http://127.0.0.1:$1/health" >/dev/null; }
+t_on_gpu()      { nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -q llama; }
+t_key_needed()  { [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$PORT_BIG/v1/models")" == 401 ]]; }
+t_chat() {  # port model
+  curl -sf --max-time 600 -H "Authorization: Bearer $LKEY" -H 'content-type: application/json' \
+    -d "{\"model\":\"$2\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ok\"}]}" \
+    "http://127.0.0.1:$1/v1/chat/completions" \
+    | jq -e '((.choices[0].message.content // "") + (.choices[0].message.reasoning_content // "")) | length > 0'
+}
+t_messages() {
+  curl -sf --max-time 600 -H "Authorization: Bearer $LKEY" -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
+    -d "{\"model\":\"$P_BIG_ALIAS\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ok\"}]}" \
+    "http://127.0.0.1:$PORT_BIG/v1/messages" | jq -e '.type == "message"'
+}
+t_stack_all_up() {
+  local want have
+  want="$(cd "$STACK_DIR" && docker compose --env-file stack.env config --services | sort)"
+  have="$(cd "$STACK_DIR" && docker compose --env-file stack.env ps --status running --services | sort)"
+  [[ -n "$want" && "$want" == "$have" ]]
+}
+t_none_unhealthy() { [[ -z "$(docker ps -q --filter health=unhealthy --filter health=starting)" ]]; }
+t_gateway() {
+  local mkey; mkey="$(grep -oP '^LITELLM_MASTER_KEY=\K.*' "$STACK_DIR/stack.env")"
+  curl -sf --max-time 600 -H "Authorization: Bearer $mkey" -H 'content-type: application/json' \
+    -d "{\"model\":\"$P_BIG_ALIAS\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the word ok\"}]}" \
+    http://127.0.0.1:4000/v1/chat/completions | jq -e '.choices[0].message != null'
+}
+t_url()         { curl -sf --max-time 10 "$1" >/dev/null; }
+t_portainer()   { [[ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 https://127.0.0.1:9443/)" =~ ^(200|30[0-9])$ ]]; }
+t_ts_serve()    { tailscale serve status 2>/dev/null | grep -q '127.0.0.1:3000'; }
+t_ufw()         { ufw status | grep -q 'Status: active'; }
+t_timers()      { systemctl is-enabled --quiet ai-box-backup.timer && systemctl is-enabled --quiet apt-daily-upgrade.timer; }
+t_backup()      { /usr/local/sbin/ai-box backup && [[ -n "$(find "$BACKUP_DIR" -maxdepth 1 -name 'ai-box-*' -mmin -20 2>/dev/null)" ]]; }
+t_smart() {
+  local d rc
+  command -v smartctl >/dev/null || return 0
+  for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{print $1}'); do
+    [[ "$d" == /dev/zram* || "$d" == /dev/loop* ]] && continue
+    rc=0; smartctl -H "$d" >/dev/null 2>&1 || rc=$?
+    (( rc & 8 )) && return 1      # bit 3: the disk says it is failing
+  done
+  return 0
+}
+
+final_checks() {
+  say "Final checks"
+  echo "    (waiting for the model and the apps to finish starting...)"
+  wait_big_healthy || true
+  local i
+  for i in $(seq 1 60); do t_stack_all_up && t_none_unhealthy && break; sleep 5; done
+
+  CHK_PASS=0 CHK_FAIL=0 CHK_WARN=0 CHK_LINES=""
+  echo "    GPU and driver"
+  chk "GPU visible to the driver (nvidia-smi)" "journalctl -k -b | grep -iE 'nvidia|nvrm'" t_gpu
+  chk "driver branch $NV_BRANCH (the last one for Pascal)" "sudo ai-box doctor" t_driver
+  chk "next boot's kernel has the nvidia module" "sudo ai-box update system" t_next_kernel
+  chk "CUDA 12.9 toolkit installed" "sudo bash $KIT_DIR/setup-server.sh phase1" t_cuda
+  echo "    Disks"
+  if [[ -n "$(state_get OPT_UUID)" ]]; then
+    chk "/opt is mounted from its own SSD" "lsblk ; journalctl -b | grep -i opt" t_opt
+    chk "Docker keeps its data on /opt" "cat /etc/docker/daemon.json" t_docker_root
+  fi
+  if grep -qE '[[:space:]]/srv/data[[:space:]]' /etc/fstab; then
+    chk "storage pool /srv/data mounted and writable" "systemctl status srv-data.mount ; lsblk" t_pool
+  fi
+  chk "enough free space (root >= 10 GB, /opt >= 20 GB)" "df -h ; sudo ai-box models prune" t_space
+  chk_warn "every disk reports healthy (SMART)" "sudo smartctl -a /dev/sdX" t_smart
+  echo "    Models"
+  chk "llama-server-big running and healthy" "sudo ai-box logs big" t_health "$PORT_BIG"
+  chk "model runs on the GPU" "sudo ai-box logs big ; nvidia-smi" t_on_gpu
+  chk "model answers a chat request" "sudo ai-box logs big" t_chat "$PORT_BIG" "$P_BIG_ALIAS"
+  chk "Anthropic endpoint for Claude Code answers" "sudo ai-box logs big" t_messages
+  chk "requests without the key are refused" "grep LLAMA_API_KEY $ENV_BIG" t_key_needed
+  if [[ "$P_FAST" == yes ]]; then
+    chk "llama-server-fast running and healthy" "sudo ai-box logs fast" t_health "$PORT_FAST"
+    chk "fast model answers a chat request" "sudo ai-box logs fast" t_chat "$PORT_FAST" "$FAST_ALIAS"
+  fi
+  echo "    Apps"
+  chk "all Docker containers running" "sudo ai-box status" t_stack_all_up
+  chk "no container unhealthy" "docker ps" t_none_unhealthy
+  chk "LiteLLM gateway answers through to the model" "sudo ai-box logs litellm" t_gateway
+  chk "Open WebUI answers" "sudo ai-box logs webui" t_url http://127.0.0.1:3000/health
+  chk "n8n answers" "sudo ai-box logs n8n" t_url http://127.0.0.1:5678/healthz
+  chk "Portainer answers" "sudo ai-box logs portainer" t_portainer
+  chk "Cockpit enabled" "systemctl status cockpit.socket" t_svc cockpit.socket
+  echo "    Network and safety"
+  if ts_running; then
+    chk "Tailscale connected" "tailscale status" ts_running
+    chk_warn "Open WebUI published over HTTPS in the tailnet" "admin console -> DNS: enable MagicDNS + HTTPS, then sudo ai-box reconfigure" t_ts_serve
+  else
+    chk_warn "Tailscale connected" "sign in with the link on the login screen (sudo ai-box setup-status)" ts_running
+  fi
+  chk "firewall on" "sudo ufw status verbose" t_ufw
+  chk "fail2ban running" "systemctl status fail2ban" t_svc fail2ban
+  chk "nightly backups and security updates scheduled" "systemctl list-timers" t_timers
+  chk "a test backup works" "sudo ai-box backup" t_backup
+
+  {
+    echo "ai-box setup report — $(date '+%F %T')"
+    echo "$CHK_PASS passed, $CHK_WARN warnings, $CHK_FAIL failed"
+    echo
+    printf '%s' "$CHK_LINES"
+    echo
+    echo "---- sudo ai-box doctor ----"
+    /usr/local/sbin/ai-box doctor 2>&1 | sed 's/\x1b\[[0-9;]*m//g' || true
+  } >"$REPORT"
+  chmod 600 "$REPORT"
+  echo
+  echo "    $CHK_PASS passed, $CHK_WARN warnings, $CHK_FAIL failed  (report: $REPORT)"
+}
+
+# ---- Tailscale without a keyboard: link + QR on screen, finished later ----
+ts_auth_url() {
+  local u
+  u="$(tailscale status --json 2>/dev/null | jq -r '.AuthURL // empty' 2>/dev/null || true)"
+  [[ -z "$u" ]] && u="$(journalctl -u ai-box-ts-login -o cat --no-pager 2>/dev/null | grep -o 'https://login\.tailscale\.com/[^ ]*' | tail -n1 || true)"
+  echo "$u"
+}
+ts_begin_login() {
+  ts_running && return 0
+  [[ -n "$(ts_auth_url)" ]] && return 0
+  systemctl is-active --quiet ai-box-ts-login 2>/dev/null || \
+    systemd-run --quiet --collect --unit=ai-box-ts-login timeout 3600 tailscale up --hostname="$TS_HOSTNAME" >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 30); do
+    ts_running && return 0
+    [[ -n "$(ts_auth_url)" ]] && return 0
+    sleep 2
+  done
+  return 0
+}
+show_ts_link() {
+  say "Tailscale: sign in to finish connecting the box"
+  echo "    On your phone or laptop, open:"
+  printf '\n        \033[1m%s\033[0m\n\n' "$1"
+  if command -v qrencode >/dev/null; then
+    echo "    or scan this QR code:"
+    qrencode -t ANSIUTF8 -m 2 "$1" | sed 's/^/    /'
+  fi
+  echo "    Setup carries on by itself as soon as you've signed in."
+}
+ts_wait_login() {
+  local url last="" shown=0 end=$((SECONDS + TS_WAIT_MIN * 60))
+  while ((SECONDS < end)); do
+    ts_running && return 0
+    ts_begin_login
+    url="$(ts_auth_url)"
+    if [[ -n "$url" ]] && { [[ "$url" != "$last" ]] || ((SECONDS - shown > 300)); }; then
+      echo "$url" >"$STATE_DIR/ts-url"
+      set_status RUNNING "phase 2 of 3: waiting for you to sign in to Tailscale"
+      show_ts_link "$url"
+      last="$url"; shown=$SECONDS
+    fi
+    sleep 10
+  done
+  ts_running
+}
+install_ts_finish_timer() {
+  cat >/etc/systemd/system/ai-box-ts-finish.service <<EOF
+[Unit]
+Description=ai-box: finish the Tailscale setup once you have signed in
+After=network-online.target tailscaled.service
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $KIT_DIR/setup-server.sh tailscale-finish
+EOF
+  cat >/etc/systemd/system/ai-box-ts-finish.timer <<'EOF'
+[Unit]
+Description=ai-box: check every 2 minutes for the Tailscale sign-in
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now ai-box-ts-finish.timer >/dev/null 2>&1
+}
+tailscale_finish() {
+  if [[ "$(state_get TS_PENDING)" != yes ]]; then
+    systemctl disable --now ai-box-ts-finish.timer >/dev/null 2>&1 || true
+    return 0
+  fi
+  if ! ts_running; then
+    ts_begin_login
+    local u; u="$(ts_auth_url)"
+    if [[ -n "$u" && "$u" != "$(cat "$STATE_DIR/ts-url" 2>/dev/null)" ]]; then
+      echo "$u" >"$STATE_DIR/ts-url"
+      IFS=$'\t' read -r _ st msg <"$STATE_DIR/status" || true
+      set_status "${st:-RUNNING}" "${msg:-waiting for the Tailscale sign-in}"
+    fi
+    return 0
+  fi
+  say "Signed in to Tailscale: finishing the network setup"
+  setup_tailscale
+  configure_firewall
+  systemctl disable --now ai-box-ts-finish.timer >/dev/null 2>&1 || true
+  if [[ -f "$STATE_DIR/setup-complete" ]]; then
+    load_runtime_from_state
+    print_summary >/dev/null
+    set_status READY "ready. https://$FQDN  Report: $REPORT"
+  fi
+}
+
 # ------------------------------------------------------------------ main ----
 load_config
 case "${1:-auto}" in
   check)
     preflight
     plan_disks; say "Disk plan (nothing changed)"; print_disk_plan
+    [[ -n "$D_SKIPPED" ]] && echo "    When you start the setup it offers to ERASE disks that have data on them."
     plan_models; say "Model plan"; print_plan
     echo "    Disk needed ≈ ${P_NEED_GB} GiB (models + llama.cpp build + Docker images)"
     ;;
-  phase1) phase1 ;;
-  phase2) [[ -f "$STATE_DIR/phase1-done" ]] || die "Run phase 1 first."; phase2 ;;
+  wipe-disks) take_lock; wipe_disks_mode ;;
+  phase1) take_lock; phase1 ;;
+  phase2) take_lock; [[ -f "$STATE_DIR/phase1-done" ]] || die "Run phase 1 first."; phase2 ;;
+  resume) take_lock; resume ;;
+  tailscale-finish)
+    exec 9>/run/ai-box-setup.lock; flock -n 9 || exit 0
+    tailscale_finish ;;
+  final-checks) take_lock; load_runtime_from_state; final_checks ;;
   verify-driver) verify_driver_for_boot ;;
-  update-llama) update_llama ;;
+  update-llama) take_lock; update_llama ;;
   auto|"")
-    if [[ ! -f "$STATE_DIR/phase1-done" ]]; then phase1; else phase2; fi ;;
-  *) echo "Usage: sudo bash $0 [check|phase1|phase2]"; exit 2 ;;
+    take_lock
+    if [[ -f "$STATE_DIR/setup-complete" ]]; then phase2; else start_autonomous; fi ;;
+  *) echo "Usage: sudo bash $0 [check|wipe-disks|phase1|phase2|final-checks]"; exit 2 ;;
 esac

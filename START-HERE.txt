@@ -5,87 +5,70 @@
  Lines starting with # are notes, not commands.
 
 -------------------------------------------------------------------------------
- A. GET THE KIT ONTO THE SERVER
+ 1. GET (OR UPDATE) THE KIT
 -------------------------------------------------------------------------------
- Straight from GitHub (needs only the server's network cable):
+   cd /home/gualberto/ai-box-setup && git pull
 
-   cd /home/gualberto
-   git clone https://github.com/Gualbertol123/ai-box-setup.git
+ First time only, if the folder isn't there yet:
+   cd /home/gualberto && git clone https://github.com/Gualbertol123/ai-box-setup.git
+
+-------------------------------------------------------------------------------
+ 2. START — the only time you need to type anything
+-------------------------------------------------------------------------------
    cd /home/gualberto/ai-box-setup
-   ls
-   # expect: START-HERE.txt README.txt setup-server.sh ai-box ai-box.conf.example
-   #         docker-compose.yml litellm-config.yaml stack.env.example
-   #         setup-storage.sh claude-local.sh claude-local.ps1 wake-ai-box.sh
-
- Later, to get a newer version of the kit:  cd /home/gualberto/ai-box-setup && git pull
-
- Without git:  wget https://github.com/Gualbertol123/ai-box-setup/archive/refs/heads/main.zip
-               python3 -m zipfile -e main.zip .   (folder: ai-box-setup-main)
-
- Older copies (e.g. /home/gualberto/ai-box from a USB stick) aren't used: you
- can delete them. If you already did the manual disk steps from before (mkfs
- on sda with label "opt", the /opt line in /etc/fstab, /etc/docker/daemon.json):
- leave them. The script recognises that disk and keeps it.
-
--------------------------------------------------------------------------------
- B. PREVIEW — changes nothing
--------------------------------------------------------------------------------
-   bash setup-server.sh check
-
- Check the "Disk plan" says roughly:
-   System disk: grow the root volume (98G) by ~130 GiB ...   ← the 250 GB SSD
-   /opt: /dev/sda (489G ...) — empty, will be FORMATTED       ← 525 GB SSD
-         (or "already formatted for this" if you did the manual mkfs)
-   Storage pool: /dev/sdb (3.6T ...) — empty, will be FORMATTED  ← 4 TB HDD
- and the "Model plan" shows your RAM and a sensible model.
-
- If a disk is wrong or missing: lsblk -o NAME,SIZE,ROTA,TRAN,FSTYPE,LABEL,MODEL
- then set it by hand (nano ai-box.conf — copy ai-box.conf.example first):
-   cp ai-box.conf.example ai-box.conf
-   nano ai-box.conf          # OPT_DISK=/dev/sda   POOL_DISK=/dev/sdb
-   bash setup-server.sh check
-
--------------------------------------------------------------------------------
- C. PHASE 1 — disks, drivers, system  (~20 min)
--------------------------------------------------------------------------------
    bash setup-server.sh
 
- It shows the disk plan again and waits: type   yes   (lowercase).
- At the end it checks the NVIDIA driver is ready for the next boot.
-   - "DO NOT REBOOT": don't. Send me the message.
-   - "Phase 1 done": answer Y to reboot (or type: reboot).
+ It shows every disk. The disk the system runs on is never touched.
+ If the other disks aren't empty, it lists them and asks:
+     Type ERASE    -> they are wiped (all partitions) and used:
+                      the SSD becomes /opt (models + Docker),
+                      the HDD becomes the storage pool /srv/data.
+                      Each gets a GPT table with one aligned partition.
+ Then it shows the disk plan and the model plan and asks:
+     Type yes      -> it starts.
 
 -------------------------------------------------------------------------------
- D. PHASE 2 — models, apps, Tailscale  (~30-90 min, mostly downloading)
+ 3. THEN IT RUNS BY ITSELF  (about 1-3 hours)
 -------------------------------------------------------------------------------
- Log back in as root, then:
+ Phase 1  system, NVIDIA driver, Docker              -> reboots by itself
+ Phase 2  llama.cpp, model download, apps, Tailscale -> reboots by itself
+ Phase 3  final checks (proves everything starts after a reboot)
 
-   bash /opt/ai-box/kit/setup-server.sh
+ Progress shows on the screen. If you log in meanwhile:
+   ai-box setup-log        # follow it   (Ctrl+C stops watching, not the setup)
+   ai-box setup-status     # where it is, and the Tailscale link
 
- (The kit was copied to /opt/ai-box/kit, so the USB stick isn't needed.)
- It prints a Tailscale link: open it on your phone/PC and sign in. Then it
- carries on by itself and ends with your URLs and keys.
+ ONE THING NEEDS YOU: during phase 2 a Tailscale link and a QR code appear on
+ the screen (and on the login screen). Open it on your phone and sign in.
+ If you miss it, setup carries on and finishes Tailscale whenever you sign in.
+
+ A failed step is retried twice by itself. If it still fails, it stops (no
+ reboot loop) and the login screen says so.
 
 -------------------------------------------------------------------------------
- E. FINISH
+ 4. WHEN IT SAYS "READY"
 -------------------------------------------------------------------------------
+   cat /root/ai-box-setup-report.txt     # every check, passed or not
+   ai-box info                           # your URLs and keys, any time
+
  In the Tailscale admin console (login.tailscale.com/admin):
-   - DNS → enable MagicDNS, and enable HTTPS Certificates
-   - Machines → ai-box → … → Disable key expiry
- Then on the server:
-
-   ai-box reconfigure        # only if phase 2 warned "tailscale serve failed"
-   ai-box doctor             # everything should be ✓
-   ai-box info               # your URLs and keys, any time
+   - DNS -> enable MagicDNS, and enable HTTPS Certificates
+   - Machines -> ai-box -> ... -> Disable key expiry
+ then:  ai-box reconfigure    (only if the report warned about HTTPS)
 
  Open https://ai-box.<your-tailnet>.ts.net and create the FIRST account
- right away — the first account becomes the admin.
+ right away: the first account becomes the admin.
 
 -------------------------------------------------------------------------------
- IF ANYTHING STOPS WITH AN ERROR
+ IF IT STOPS
 -------------------------------------------------------------------------------
- It names the line and the log (/var/log/ai-box-setup.log). Every step is safe
- to re-run: fix the cause and run the same command again. Or send me:
-   tail -50 /var/log/ai-box-setup.log
-   ai-box doctor
+ Send a photo of:   ai-box setup-status
+                    tail -40 /var/log/ai-box-setup.log
+ After fixing the cause, start again with:  bash setup-server.sh
+ (it carries on from where it stopped; finished steps are skipped).
+
+ Other commands:
+   bash setup-server.sh check        # preview, changes nothing
+   bash wipe-disks.sh                # only wipe the other disks (asks ERASE)
+   ai-box setup-checks               # run the final checks again
 ===============================================================================

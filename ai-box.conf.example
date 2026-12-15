@@ -84,6 +84,9 @@ TS_HOSTNAME=ai-box
 # A Tailscale auth key (tskey-auth-...) lets setup join your tailnet without
 # opening a login link. Leave empty to log in with the link it prints.
 TS_AUTHKEY=""
+# Without an auth key, setup shows a sign-in link + QR code and waits this many
+# minutes; then it finishes without Tailscale and connects once you sign in.
+TS_WAIT_MIN=30
 
 # Publish the LiteLLM gateway to your tailnet at https://<box>:8443 so agents on
 # other machines can use it with their own keys. no = localhost only.
@@ -115,3 +118,8 @@ BACKUP_TIME=03:00
 # checks the driver is ready for the new kernel before telling you to reboot.
 # Reboot automatically after updates that need it? no, or a time like 04:30.
 AUTO_REBOOT=no
+
+# ------------------------------------------------------------------ setup ---
+# After phase 2, reboot once more and run the final checks after the boot, to
+# prove the driver, disks, models and apps all come up by themselves.
+FINAL_REBOOT_TEST=yes

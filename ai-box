@@ -14,6 +14,9 @@
 #   sudo ai-box restore <backup-dir>
 #   sudo ai-box models [prune]         what's loaded / delete unused downloads
 #   sudo ai-box reconfigure            re-apply /etc/ai-box/ai-box.conf
+#   sudo ai-box setup-log              follow the setup as it runs
+#   sudo ai-box setup-status           where the setup is (and the Tailscale link)
+#   sudo ai-box setup-checks           run the final setup checks again
 
 # No `set -e`: status/doctor must keep going past failed checks. Steps that
 # must not fail are checked explicitly.
@@ -114,12 +117,13 @@ cmd_motd() {
     systemctl is-active --quiet "llama-server-$s" 2>/dev/null && out+=" $s:ok" || out+=" $s:DOWN"
   done
   nvidia-smi -L >/dev/null 2>&1 && out+=" gpu:ok" || out+=" gpu:NO-DRIVER"
-  if [[ ! -f /var/lib/ai-box-setup/phase2-done ]]; then
-    if [[ -f /var/lib/ai-box-setup/phase1-done ]]; then
-      echo " ai-box: phase 1 done — next: sudo bash $KIT_DIR/setup-server.sh"
-    fi
+  if [[ ! -f /var/lib/ai-box-setup/setup-complete && -f /var/lib/ai-box-setup/status ]]; then
+    local _t st msg; IFS=$'\t' read -r _t st msg </var/lib/ai-box-setup/status || true
+    echo " ai-box setup: $st - $msg"
+    echo " watch it: sudo ai-box setup-log"
     return 0
   fi
+  [[ -f /var/lib/ai-box-setup/phase2-done ]] || return 0
   echo " ai-box:$out   ·  sudo ai-box status | doctor"
 }
 
@@ -444,7 +448,7 @@ cmd_info() {
   [[ -f /root/ai-box-access.txt ]] && cat /root/ai-box-access.txt || die "No access file yet — run setup phase 2."
 }
 
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
 
 case "${1:-status}" in
   status) cmd_status ;;
@@ -459,6 +463,17 @@ case "${1:-status}" in
   models) shift; cmd_models "$@" ;;
   reconfigure) exec bash "$KIT_DIR/setup-server.sh" phase2 ;;
   motd) cmd_motd ;;
+  setup-log) exec tail -n 80 -F /var/log/ai-box-setup.log ;;
+  setup-status)
+    if [[ -f /var/lib/ai-box-setup/status ]]; then
+      IFS=$'\t' read -r t st msg </var/lib/ai-box-setup/status || true
+      echo "$st ($t): $msg"
+      [[ -f /var/lib/ai-box-setup/ts-url ]] && echo "Tailscale sign-in: $(cat /var/lib/ai-box-setup/ts-url)"
+      [[ -f /root/ai-box-setup-report.txt ]] && echo "Report: /root/ai-box-setup-report.txt"
+    else
+      echo "Setup hasn't started."
+    fi ;;
+  setup-checks) exec bash "$KIT_DIR/setup-server.sh" final-checks ;;
   help|-h|--help) usage ;;
   *) usage; exit 2 ;;
 esac
