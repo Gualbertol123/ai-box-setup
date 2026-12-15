@@ -1234,6 +1234,7 @@ harden_ssh() {
   fi
   mkdir -p /etc/ssh/sshd_config.d
   echo 'PermitRootLogin no' >/etc/ssh/sshd_config.d/10-ai-box.conf
+  mkdir -p /run/sshd   # Ubuntu 24.04 starts ssh on demand; sshd -t needs this dir
   sshd -t && { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true; }
   cat >/etc/fail2ban/jail.local <<'EOF'
 [DEFAULT]
@@ -1302,7 +1303,7 @@ EOF
 print_summary() {
   local envf="$STACK_DIR/stack.env" mkey
   mkey="$(grep -oP '^LITELLM_MASTER_KEY=\K.*' "$envf")"
-  local u="${SUDO_USER:-you}"
+  local u="${SUDO_USER:-$(id -nu 1000 2>/dev/null || echo you)}"
   local slot_ctx=$((BIG_CTX / BIG_PARALLEL))
   local out="/root/ai-box-access.txt"
   local FQDN="${FQDN:-ai-box.YOUR-TAILNET.ts.net (after the Tailscale sign-in)}"
