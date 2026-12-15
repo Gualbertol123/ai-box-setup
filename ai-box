@@ -17,6 +17,9 @@
 #   sudo ai-box setup-log              follow the setup as it runs
 #   sudo ai-box setup-status           where the setup is (and the Tailscale link)
 #   sudo ai-box setup-checks           run the final setup checks again
+#   sudo ai-box claude [status|setup|login|attach|logs|restart|update|stop|start]
+#                                      Claude Code always on, driven from the Claude
+#                                      app via Remote Control (setup once: claude setup)
 
 # No `set -e`: status/doctor must keep going past failed checks. Steps that
 # must not fail are checked explicitly.
@@ -124,6 +127,9 @@ cmd_motd() {
     return 0
   fi
   [[ -f /var/lib/ai-box-setup/phase2-done ]] || return 0
+  if [[ -f /etc/systemd/system/claude-code.service ]]; then
+    systemctl is-active --quiet claude-code && out+=" claude:ok" || out+=" claude:DOWN"
+  fi
   echo " ai-box:$out   ·  sudo ai-box status | doctor"
 }
 
@@ -223,6 +229,8 @@ cmd_doctor() {
   local held; held="$(apt list --upgradable 2>/dev/null | grep -cE '^(linux-|nvidia-|libnvidia-|cuda-)' || true)"
   ((held > 0)) && note "$held kernel/driver/CUDA update(s) waiting" "sudo ai-box update system"
   [[ -f /var/run/reboot-required ]] && note "a reboot is pending" "sudo ai-box update system, then sudo reboot"
+
+  if [[ -f "$CL_UNIT" ]]; then say "Claude Code"; cl_status quiet; fi
 
   echo
   if ((FAILS == 0)); then printf '%sAll good%s (%d note%s).\n' "$C_OK" "$C_0" "$WARNS" "$([[ $WARNS == 1 ]] || echo s)"
@@ -448,7 +456,195 @@ cmd_info() {
   [[ -f /root/ai-box-access.txt ]] && cat /root/ai-box-access.txt || die "No access file yet — run setup phase 2."
 }
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+# ========================================================= claude code ======
+# Claude Code running on this box all the time, with Remote Control on: you
+# drive it from the Claude app (phone) or claude.ai/code. It runs as your
+# normal user (not root) in ~/claude, inside a tmux session kept alive by
+# systemd; if it exits (network gone >10 min, crash, an update), it restarts.
+CL_UNIT=/etc/systemd/system/claude-code.service
+CL_LOOP=/usr/local/lib/ai-box/claude-rc-loop
+CL_ENV=/etc/ai-box-claude.env
+
+cl_user() {
+  local u=""
+  [[ -f "$CL_ENV" ]] && u="$(grep -oP '^CL_USER=\K.*' "$CL_ENV" || true)"
+  [[ -n "$u" ]] || u="${SUDO_USER:-}"
+  [[ -n "$u" && "$u" != root ]] || u="$(id -nu 1000 2>/dev/null || true)"
+  [[ -n "$u" ]] || die "No normal user found. Use: sudo ai-box claude setup <user>"
+  echo "$u"
+}
+cl_home() { getent passwd "$1" | cut -d: -f6; }
+cl_as()   { local u="$1"; shift; sudo -u "$u" -H env PATH="$(cl_home "$u")/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"; }
+cl_tmux() { local u; u="$(cl_user)"; sudo -u "$u" -H tmux -L claude "$@"; }
+
+cmd_claude() {
+  local sub="${1:-status}"; shift || true
+  case "$sub" in
+    setup)   cl_setup "$@" ;;
+    login)   cl_login ;;
+    attach|open)
+      echo "Attaching to the Claude Code session. To leave it running: press Ctrl+b, then d."
+      sleep 2; cl_tmux attach -t claude ;;
+    logs)    cl_tmux capture-pane -p -t claude -S -200 2>/dev/null || die "Not running: sudo ai-box claude restart" ;;
+    restart) systemctl restart claude-code && echo "restarted" ;;
+    stop)    systemctl disable --now claude-code && echo "stopped (and won't start at boot): sudo ai-box claude start" ;;
+    start)   systemctl enable --now claude-code && echo "started" ;;
+    update)  local u; u="$(cl_user)"; cl_as "$u" claude update; systemctl restart claude-code ;;
+    status)  cl_status ;;
+    *) echo "Usage: sudo ai-box claude [status|setup|login|attach|logs|restart|update|stop|start]"; return 2 ;;
+  esac
+}
+
+cl_setup() {
+  local u="${1:-}"; [[ -n "$u" ]] || u="$(cl_user)"
+  id "$u" >/dev/null 2>&1 || die "No user '$u'."
+  local h; h="$(cl_home "$u")"
+  [[ -t 0 ]] || die "Run this at a terminal: it needs you twice (sign-in, then 'Enable Remote Control? y')."
+
+  say "Claude Code for user '$u' (works in $h/claude)"
+  command -v tmux >/dev/null || apt-get install -y tmux >/dev/null
+  # A server never sleeps (some BIOSes/installers leave suspend reachable).
+  systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1 || true
+  sudo -u "$u" mkdir -p "$h/claude"
+  if [[ ! -x "$h/.local/bin/claude" ]]; then
+    echo "  installing Claude Code (native installer; it keeps itself up to date)"
+    sudo -u "$u" -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash' || die "Install failed."
+  fi
+  pass "Claude Code $(cl_as "$u" claude --version 2>/dev/null | head -n1)"
+
+  cat <<EOF
+
+  STEP 1 of 2 — sign in and trust the folder
+    Claude Code opens now. If it asks you to log in, choose your Claude
+    account (Pro/Max/Team — NOT an API key: Remote Control needs the account).
+    It shows a link: open it on a device where you can copy and paste (this
+    is easiest from the Cockpit terminal: https://<box>:9090 -> Terminal),
+    sign in, paste the code back. Say yes when it asks to trust the folder.
+    Then type   /exit
+EOF
+  read -r -p "  Press Enter to open Claude Code... " _ || true
+  trap 'true' INT        # Ctrl+C reaches Claude Code, not this script
+  (cd "$h/claude" && cl_as "$u" claude) || true
+
+  cat <<EOF
+
+  STEP 2 of 2 — switch Remote Control on (once)
+    It asks "Enable Remote Control? (y/n)": type  y
+    When it says it's ready (it shows a link), press  Ctrl+C
+    (the always-on service takes over right after).
+EOF
+  read -r -p "  Press Enter to continue... " _ || true
+  (cd "$h/claude" && cl_as "$u" claude remote-control --name "$(hostname -s)") || true
+  trap - INT
+
+  # the always-on service
+  mkdir -p "$(dirname "$CL_LOOP")"
+  cat >"$CL_ENV" <<EOF
+# Settings for claude-code.service (sudo ai-box claude restart after editing)
+CL_USER=$u
+RC_NAME=$(hostname -s)
+# Extra arguments for 'claude remote-control', e.g. --permission-mode acceptEdits
+RC_ARGS=
+EOF
+  chmod 644 "$CL_ENV"
+  cat >"$CL_LOOP" <<'EOF'
+#!/bin/bash
+# Keeps 'claude remote-control' running forever. It exits on its own after
+# ~10 min without network, on a crash, or never; each restart also picks up
+# a Claude Code update that was installed in the background.
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+cd "$HOME/claude" || exit 1
+while true; do
+  start=$(date +%s)
+  echo "[$(date '+%F %T')] starting: claude remote-control --name ${RC_NAME:-ai-box} ${RC_ARGS:-}"
+  # shellcheck disable=SC2086
+  claude remote-control --name "${RC_NAME:-ai-box}" ${RC_ARGS:-}
+  rc=$?
+  ran=$(( $(date +%s) - start ))
+  wait=15; ((ran < 60)) && wait=120   # failing fast (no network, signed out): back off
+  echo "[$(date '+%F %T')] claude exited (code $rc after ${ran}s); restarting in ${wait}s"
+  sleep "$wait"
+done
+EOF
+  chmod 755 "$CL_LOOP"
+  cat >"$CL_UNIT" <<EOF
+[Unit]
+Description=Claude Code, always on, with Remote Control (user $u)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=forking
+User=$u
+Environment=HOME=$h
+EnvironmentFile=$CL_ENV
+WorkingDirectory=$h/claude
+ExecStart=/usr/bin/tmux -L claude new-session -d -s claude -x 220 -y 50 $CL_LOOP
+ExecStop=/usr/bin/tmux -L claude kill-server
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable claude-code >/dev/null 2>&1
+  systemctl restart claude-code
+  sleep 8
+  cl_status
+  cat <<EOF
+
+  Use it: open the Claude app (or claude.ai/code) -> Code -> find "$(hostname -s)"
+  (a computer icon with a green dot) and start a session there.
+  On the box:  sudo ai-box claude attach   (leave with Ctrl+b, then d)
+EOF
+}
+
+cl_login() {
+  local u; u="$(cl_user)"
+  echo "Sign in again: Claude Code opens; type /login, follow the link, then /exit."
+  trap 'true' INT
+  (cd "$(cl_home "$u")/claude" && cl_as "$u" claude) || true
+  trap - INT
+  systemctl restart claude-code && echo "Remote Control restarted with the new sign-in."
+}
+
+cl_status() {  # cl_status [quiet]
+  local u; u="$(cl_user)"
+  if [[ ! -f "$CL_UNIT" ]]; then echo "Claude Code isn't set up yet: sudo ai-box claude setup"; return 1; fi
+  if systemctl is-active --quiet claude-code; then pass "claude-code service running (user $u)"
+  else fail "claude-code service not running" "sudo ai-box claude restart ; sudo ai-box claude logs"; fi
+  local v; v="$(cl_as "$u" claude --version 2>/dev/null | head -n1)"
+  [[ -n "$v" ]] && pass "Claude Code $v"
+  cl_signin_check "$u"
+  [[ "${1:-}" == quiet ]] && return 0
+  local last; last="$(cl_tmux capture-pane -p -t claude -S -40 2>/dev/null | grep -v '^\s*$' | tail -n 3)"
+  [[ -n "$last" ]] && { echo "  last lines on its screen:"; sed 's/^/    /' <<<"$last"; }
+  return 0
+}
+
+# Warn well before the subscription sign-in ends (Remote Control stops then).
+cl_signin_check() {
+  local u="$1" line end left
+  line="$(cl_as "$u" claude auth status --text 2>/dev/null | grep -i 'sign-in ends' | head -n1)"
+  if [[ -z "$line" ]]; then
+    if cl_as "$u" claude auth status >/dev/null 2>&1; then pass "Claude account signed in"
+    else fail "Claude Code is not signed in" "sudo ai-box claude login"; fi
+    return 0
+  fi
+  end="$(sed 's/.*[Ss]ign-in ends:[[:space:]]*//' <<<"$line")"
+  local ts; ts="$(date -d "$end" +%s 2>/dev/null || echo 0)"
+  if ((ts > 0)); then
+    left=$(( (ts - $(date +%s)) / 86400 ))
+    if ((left < 0)); then fail "Claude sign-in has ended ($end)" "sudo ai-box claude login"
+    elif ((left < 14)); then note "Claude sign-in ends in $left days ($end)" "sudo ai-box claude login"
+    else pass "Claude sign-in valid for $left more days"; fi
+  else
+    pass "Claude sign-in: $end"
+  fi
+}
+
+usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; }
 
 case "${1:-status}" in
   status) cmd_status ;;
@@ -463,6 +659,7 @@ case "${1:-status}" in
   models) shift; cmd_models "$@" ;;
   reconfigure) exec bash "$KIT_DIR/setup-server.sh" phase2 ;;
   motd) cmd_motd ;;
+  claude) shift; cmd_claude "$@" ;;
   setup-log) exec tail -n 80 -F /var/log/ai-box-setup.log ;;
   setup-status)
     if [[ -f /var/lib/ai-box-setup/status ]]; then
