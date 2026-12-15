@@ -519,7 +519,7 @@ phase1() {
   grep -qi 'AuthenticAMD' /proc/cpuinfo && ucode=amd64-microcode
   apt_get install -y build-essential cmake git curl wget ca-certificates gnupg jq \
     pciutils mokutil ufw unattended-upgrades python3-venv libcurl4-openssl-dev libssl-dev \
-    fail2ban fwupd ethtool lm-sensors smartmontools htop nvtop bsdextrautils qrencode "$ucode"
+    openssh-server fail2ban fwupd ethtool lm-sensors smartmontools htop nvtop bsdextrautils qrencode "$ucode"
   # Cockpit WITHOUT its recommends: they pull in NetworkManager, which fights
   # Ubuntu Server's netplan/networkd and can stall boot.
   apt_get install -y --no-install-recommends cockpit cockpit-ws cockpit-system \
@@ -1227,6 +1227,12 @@ configure_firewall() {
 
 harden_ssh() {
   say "SSH: no root login; fail2ban on (your tailnet is trusted)"
+  # Ubuntu's installer only adds the SSH server if its box was ticked.
+  if ! dpkg -s openssh-server >/dev/null 2>&1; then
+    echo "    installing the SSH server (for remote access over Tailscale)"
+    apt_get install -y openssh-server
+  fi
+  mkdir -p /etc/ssh/sshd_config.d
   echo 'PermitRootLogin no' >/etc/ssh/sshd_config.d/10-ai-box.conf
   sshd -t && { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true; }
   cat >/etc/fail2ban/jail.local <<'EOF'
