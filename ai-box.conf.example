@@ -96,11 +96,12 @@ EXPOSE_GATEWAY=yes
 # setup over an SSH session from the LAN (so the firewall doesn't cut you off).
 ALLOW_LAN_SSH=auto      # auto | yes | no
 
-# Cockpit (the web console, port 9090) from your home LAN too, e.g.
-# https://192.168.1.176:9090 from a PC without Tailscale. The router's
-# firewall still keeps it off the internet. (Browser warns about the
-# certificate when you use the IP address: that's expected.)
-ALLOW_LAN_COCKPIT=no    # yes | no
+# Cockpit (the web console, port 9090) from your home LAN, for a PC without
+# Tailscale. Best: list only your own devices (give them a fixed address in
+# the router: "DHCP reservation"), e.g.  ALLOW_LAN_COCKPIT="192.168.1.50"
+# Several: "192.168.1.50 192.168.1.51". yes = the whole LAN. no = Tailscale only.
+# Apply with:  sudo bash /opt/ai-box/kit/setup-server.sh security
+ALLOW_LAN_COCKPIT=no
 
 # Private subnet for the Docker stack. The firewall lets only this subnet
 # (LiteLLM) reach the model ports from inside the box. Change only if it

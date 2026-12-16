@@ -1221,15 +1221,26 @@ configure_firewall() {
       ufw delete allow from "$lan" to any port 22 proto tcp >/dev/null 2>&1 || true
     fi
   fi
-  # Cockpit (port 9090) from the home LAN, behind the router's firewall.
-  if yesish "$ALLOW_LAN_COCKPIT" && [[ -n "$lan" ]]; then
-    ufw allow from "$lan" to any port 9090 proto tcp comment 'Cockpit from LAN' >/dev/null
-    ok "Cockpit open to the LAN: https://$(ip -o -f inet addr show | awk -v n="$lan" '$2!="lo" && $2!="tailscale0" {split($4,a,"/"); print a[1]; exit}'):9090"
-  elif [[ -n "$lan" ]] && ufw status 2>/dev/null | grep -q 'Cockpit from LAN'; then
-    ufw delete allow from "$lan" to any port 9090 proto tcp >/dev/null 2>&1 || true
-  fi
+  # Cockpit (port 9090) from the home LAN: only the devices you list, or the
+  # whole LAN with ALLOW_LAN_COCKPIT=yes. Rebuilt from the setting every time.
+  local n src srcs=""
+  for n in $(ufw status numbered 2>/dev/null | grep 'Cockpit from LAN' | sed -E 's/^\[ *([0-9]+)\].*/\1/' | sort -rn); do
+    ufw --force delete "$n" >/dev/null 2>&1 || true
+  done
+  case "${ALLOW_LAN_COCKPIT,,}" in
+    ""|no|off|false|0) ;;
+    yes|on|true|1|lan) srcs="$lan" ;;
+    *) srcs="${ALLOW_LAN_COCKPIT//,/ }" ;;
+  esac
+  for src in $srcs; do
+    python3 -c "import ipaddress,sys; ipaddress.ip_network(sys.argv[1], strict=False)" "$src" 2>/dev/null \
+      || { warn "ALLOW_LAN_COCKPIT: '$src' isn't an IP address or network; skipped."; continue; }
+    ufw allow from "$src" to any port 9090 proto tcp comment 'Cockpit from LAN' >/dev/null
+    ok "Cockpit reachable from $src"
+  done
+  ufw logging low >/dev/null 2>&1 || true      # blocked attempts -> /var/log/ufw.log
   ufw --force enable >/dev/null
-  ok "UFW active"
+  ok "UFW active (everything not listed above is blocked)"
 }
 
 harden_ssh() {
@@ -1243,16 +1254,43 @@ harden_ssh() {
   echo 'PermitRootLogin no' >/etc/ssh/sshd_config.d/10-ai-box.conf
   mkdir -p /run/sshd   # Ubuntu 24.04 starts ssh on demand; sshd -t needs this dir
   sshd -t && { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true; }
+  # Cockpit logs failed logins through PAM; its remote address may come as
+  # an IPv4-mapped IPv6 (::ffff:192.168.1.10).
+  cat >/etc/fail2ban/filter.d/ai-box-cockpit.conf <<'EOF'
+[Definition]
+failregex = pam_unix\(cockpit:auth\): authentication failure;.*rhost=(?:::ffff:)?<HOST>
+            cockpit-session: .*(?:[Aa]uthentication failed|unknown user).* from (?:::ffff:)?<HOST>
+ignoreregex =
+EOF
   cat >/etc/fail2ban/jail.local <<'EOF'
 [DEFAULT]
+# Your tailnet is trusted; everything else gets banned after repeated failures,
+# for longer each time it comes back.
 ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
+bantime = 1h
+bantime.increment = true
+bantime.maxtime = 1w
+findtime = 15m
+maxretry = 5
 [sshd]
 enabled = true
 backend = systemd
-maxretry = 5
-bantime = 1h
+[cockpit]
+enabled = true
+backend = systemd
+filter = ai-box-cockpit
+port = 9090
+maxretry = 4
 EOF
+  fail2ban-client -t >/dev/null 2>&1 || warn "fail2ban config test failed: sudo fail2ban-client -t"
   systemctl enable fail2ban >/dev/null 2>&1; systemctl restart fail2ban
+  # Cockpit: log out after 15 idle minutes; root can never log in (default list).
+  mkdir -p /etc/cockpit
+  if ! grep -q '^IdleTimeout' /etc/cockpit/cockpit.conf 2>/dev/null; then
+    printf '[Session]\nIdleTimeout=15\n' >>/etc/cockpit/cockpit.conf
+  fi
+  grep -qx root /etc/cockpit/disallowed-users 2>/dev/null || echo root >>/etc/cockpit/disallowed-users
+  ok "fail2ban guards SSH and Cockpit; Cockpit logs out after 15 idle minutes"
 }
 
 setup_wol() {
@@ -1927,6 +1965,7 @@ case "${1:-auto}" in
     exec 9>/run/ai-box-setup.lock; flock -n 9 || exit 0
     tailscale_finish ;;
   final-checks) take_lock; load_runtime_from_state; final_checks ;;
+  security) take_lock; configure_firewall; harden_ssh; ufw status verbose ;;
   verify-driver) verify_driver_for_boot ;;
   update-llama) take_lock; update_llama ;;
   auto|"")
