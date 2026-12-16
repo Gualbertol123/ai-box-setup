@@ -74,7 +74,7 @@ export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 KNOBS=(MODEL_PROFILE BIG_REPO BIG_QUANT BIG_ALIAS BIG_SIZE_GB FAST_ENABLE FAST_REPO
   FAST_QUANT FAST_ALIAS BIG_CTX BIG_PARALLEL FAST_CTX FAST_PARALLEL BIG_VISION
   BIG_EXTRA_ARGS FAST_EXTRA_ARGS HF_TOKEN LLAMA_REF GPU_POWER_LIMIT TS_HOSTNAME
-  TS_AUTHKEY EXPOSE_GATEWAY ALLOW_LAN_SSH DOCKER_SUBNET TZ BACKUP_DIR BACKUP_KEEP
+  TS_AUTHKEY EXPOSE_GATEWAY ALLOW_LAN_SSH ALLOW_LAN_COCKPIT DOCKER_SUBNET TZ BACKUP_DIR BACKUP_KEEP
   BACKUP_TIME AUTO_REBOOT OPT_DISK POOL_DISK GROW_ROOT TS_WAIT_MIN FINAL_REBOOT_TEST)
 declare -A CLI_OVERRIDE=()
 for v in "${KNOBS[@]}"; do [[ -n "${!v+x}" ]] && CLI_OVERRIDE[$v]="${!v}"; done
@@ -85,7 +85,7 @@ load_config() {
   FAST_ENABLE=auto FAST_REPO="unsloth/Qwen3.5-9B-GGUF" FAST_QUANT="Q4_K_M" FAST_ALIAS="qwen3.5-9b"
   BIG_CTX=131072 BIG_PARALLEL=2 FAST_CTX=32768 FAST_PARALLEL=4 BIG_VISION=yes
   BIG_EXTRA_ARGS="" FAST_EXTRA_ARGS="" HF_TOKEN="" LLAMA_REF=auto GPU_POWER_LIMIT=""
-  TS_HOSTNAME=ai-box TS_AUTHKEY="" EXPOSE_GATEWAY=yes ALLOW_LAN_SSH=auto
+  TS_HOSTNAME=ai-box TS_AUTHKEY="" EXPOSE_GATEWAY=yes ALLOW_LAN_SSH=auto ALLOW_LAN_COCKPIT=no
   DOCKER_SUBNET=172.30.0.0/24 TZ=auto BACKUP_DIR=auto BACKUP_KEEP=7 BACKUP_TIME=03:00
   AUTO_REBOOT=no OPT_DISK=auto POOL_DISK=auto GROW_ROOT=auto
   TS_WAIT_MIN=30 FINAL_REBOOT_TEST=yes
@@ -1220,6 +1220,13 @@ configure_firewall() {
     if [[ -n "$lan" ]] && ufw status 2>/dev/null | grep -q 'SSH from LAN'; then
       ufw delete allow from "$lan" to any port 22 proto tcp >/dev/null 2>&1 || true
     fi
+  fi
+  # Cockpit (port 9090) from the home LAN, behind the router's firewall.
+  if yesish "$ALLOW_LAN_COCKPIT" && [[ -n "$lan" ]]; then
+    ufw allow from "$lan" to any port 9090 proto tcp comment 'Cockpit from LAN' >/dev/null
+    ok "Cockpit open to the LAN: https://$(ip -o -f inet addr show | awk -v n="$lan" '$2!="lo" && $2!="tailscale0" {split($4,a,"/"); print a[1]; exit}'):9090"
+  elif [[ -n "$lan" ]] && ufw status 2>/dev/null | grep -q 'Cockpit from LAN'; then
+    ufw delete allow from "$lan" to any port 9090 proto tcp >/dev/null 2>&1 || true
   fi
   ufw --force enable >/dev/null
   ok "UFW active"
