@@ -519,7 +519,6 @@ cl_setup() {
   local u="${1:-}"; [[ -n "$u" ]] || u="$(cl_user)"
   id "$u" >/dev/null 2>&1 || die "No user '$u'."
   local h; h="$(cl_home "$u")"
-  [[ -t 0 ]] || die "Run this at a terminal: it needs you twice (sign-in, then 'Enable Remote Control? y')."
 
   say "Claude Code for user '$u' (works in $h/claude)"
   command -v tmux >/dev/null || apt-get install -y tmux >/dev/null
@@ -533,31 +532,26 @@ cl_setup() {
   pass "Claude Code $(cl_as "$u" claude --version 2>/dev/null | head -n1)"
   cl_pretrust "$u" "$h/claude" && pass "work folder $h/claude marked as trusted"
 
-  cat <<EOF
+  # Sign-in is the only step that needs a person (a link and a code to paste).
+  if cl_as "$u" claude auth status >/dev/null 2>&1; then
+    pass "Claude account already signed in"
+  else
+    cat <<EOF
 
-  STEP 1 of 2 — sign in
-    Claude Code opens now. No arrow keys needed: press Enter to accept
-    each default. When it asks how to log in, the first choice (your Claude
-    account, Pro/Max/Team) is the right one: press Enter.
-    It shows a link: open it, sign in, copy the code and paste it back.
-    If it opens straight to a "> " prompt, you're already signed in.
+  SIGN IN (once)
+    Claude Code opens now. No arrow keys needed: press Enter to accept each
+    default. "Claude account" (Pro/Max/Team) is the right login choice.
+    Open the link it shows, sign in, copy the code and paste it back.
     Then type   /exit   and press Enter.
 EOF
-  read -r -p "  Press Enter to open Claude Code... " _ || true
-  trap 'true' INT        # Ctrl+C reaches Claude Code, not this script
-  (cd "$h/claude" && cl_as "$u" claude) || true
-
-  cat <<EOF
-
-  STEP 2 of 2 — switch Remote Control on (once)
-    It asks "Enable Remote Control? (y/n)": type  y
-    When it says it's ready (it shows a link), press  Ctrl+C
-    (the always-on service takes over right after).
-EOF
-  read -r -p "  Press Enter to continue... " _ || true
-  cl_pretrust "$u" "$h/claude" >/dev/null 2>&1 || true   # in case step 1 reset it
-  (cd "$h/claude" && cl_as "$u" claude remote-control --name "$(hostname -s)") || true
-  trap - INT
+    read -r -p "  Press Enter to open Claude Code... " _ || true
+    trap 'true' INT
+    (cd "$h/claude" && cl_as "$u" claude) || true
+    trap - INT
+    cl_as "$u" claude auth status >/dev/null 2>&1 \
+      || die "Not signed in yet. Run  sudo ai-box claude setup  again and finish the sign-in."
+    cl_pretrust "$u" "$h/claude" >/dev/null 2>&1 || true
+  fi
 
   # the always-on service
   mkdir -p "$(dirname "$CL_LOOP")"
@@ -576,8 +570,24 @@ EOF
 # a Claude Code update that was installed in the background.
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 cd "$HOME/claude" || exit 1
+# Answers the one-time "Enable Remote Control? (y/n)" question by itself,
+# so nobody has to be at a keyboard (it runs inside tmux, under systemd).
+auto_yes() {
+  local i
+  for i in $(seq 1 60); do
+    sleep 2
+    if tmux capture-pane -p -t "$TMUX_PANE" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 4 | grep -qi 'enable remote control'; then
+      tmux send-keys -t "$TMUX_PANE" y
+      sleep 2
+      tmux capture-pane -p -t "$TMUX_PANE" | grep -v '^[[:space:]]*$' | tail -n 1 | grep -qi 'y/n' && tmux send-keys -t "$TMUX_PANE" Enter
+      echo "[auto] answered y to 'Enable Remote Control?'" >>"$HOME/claude/.ai-box-rc.log"
+      return
+    fi
+  done
+}
 while true; do
   start=$(date +%s)
+  auto_yes &
   echo "[$(date '+%F %T')] starting: claude remote-control --name ${RC_NAME:-ai-box} ${RC_ARGS:-}"
   # shellcheck disable=SC2086
   claude remote-control --name "${RC_NAME:-ai-box}" ${RC_ARGS:-}
@@ -612,10 +622,16 @@ EOF
   systemctl daemon-reload
   systemctl enable claude-code >/dev/null 2>&1
   systemctl restart claude-code
-  sleep 8
+  echo "  starting Remote Control (it switches itself on; about 30 seconds)..."
+  for _ in $(seq 1 30); do
+    sleep 3
+    cl_tmux capture-pane -p -t claude 2>/dev/null | grep -qiE 'claude\.ai/code|connected|ready|waiting for' && break
+  done
   cl_status
   cat <<EOF
 
+  It runs under systemd: closing this terminal, logging out or rebooting
+  doesn't stop it.
   Use it: open the Claude app (or claude.ai/code) -> Code -> find "$(hostname -s)"
   (a computer icon with a green dot) and start a session there.
   On the box:  sudo ai-box claude attach   (leave with Ctrl+b, then d)
