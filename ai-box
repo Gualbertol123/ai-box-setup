@@ -495,6 +495,26 @@ cmd_claude() {
   esac
 }
 
+# Mark the work folder as trusted in the user's ~/.claude.json, so Claude Code
+# never shows the "trust this folder?" menu (it needs arrow keys, which a
+# phone's browser terminal doesn't have, and its default answer is "No, exit").
+cl_pretrust() {
+  local u="$1" dir="$2" h; h="$(cl_home "$u")"
+  sudo -u "$u" -H python3 - "$h/.claude.json" "$dir" <<'PY2' || warn "could not pre-trust $dir"
+import json, os, sys
+path, folder = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f: data = json.load(f)
+except FileNotFoundError:
+    data = {}
+proj = data.setdefault("projects", {}).setdefault(folder, {})
+proj["hasTrustDialogAccepted"] = True
+tmp = path + ".tmp"
+with open(tmp, "w") as f: json.dump(data, f, indent=2)
+os.chmod(tmp, 0o600); os.replace(tmp, path)
+PY2
+}
+
 cl_setup() {
   local u="${1:-}"; [[ -n "$u" ]] || u="$(cl_user)"
   id "$u" >/dev/null 2>&1 || die "No user '$u'."
@@ -511,16 +531,17 @@ cl_setup() {
     sudo -u "$u" -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash' || die "Install failed."
   fi
   pass "Claude Code $(cl_as "$u" claude --version 2>/dev/null | head -n1)"
+  cl_pretrust "$u" "$h/claude" && pass "work folder $h/claude marked as trusted"
 
   cat <<EOF
 
-  STEP 1 of 2 — sign in and trust the folder
-    Claude Code opens now. If it asks you to log in, choose your Claude
-    account (Pro/Max/Team — NOT an API key: Remote Control needs the account).
-    It shows a link: open it on a device where you can copy and paste (this
-    is easiest from the Cockpit terminal: https://<box>:9090 -> Terminal),
-    sign in, paste the code back. Say yes when it asks to trust the folder.
-    Then type   /exit
+  STEP 1 of 2 — sign in
+    Claude Code opens now. No arrow keys needed: press Enter to accept
+    each default. When it asks how to log in, the first choice (your Claude
+    account, Pro/Max/Team) is the right one: press Enter.
+    It shows a link: open it, sign in, copy the code and paste it back.
+    If it opens straight to a "> " prompt, you're already signed in.
+    Then type   /exit   and press Enter.
 EOF
   read -r -p "  Press Enter to open Claude Code... " _ || true
   trap 'true' INT        # Ctrl+C reaches Claude Code, not this script
@@ -534,6 +555,7 @@ EOF
     (the always-on service takes over right after).
 EOF
   read -r -p "  Press Enter to continue... " _ || true
+  cl_pretrust "$u" "$h/claude" >/dev/null 2>&1 || true   # in case step 1 reset it
   (cd "$h/claude" && cl_as "$u" claude remote-control --name "$(hostname -s)") || true
   trap - INT
 
