@@ -500,7 +500,7 @@ cmd_claude() {
 # phone's browser terminal doesn't have, and its default answer is "No, exit").
 cl_pretrust() {
   local u="$1" dir="$2" h; h="$(cl_home "$u")"
-  sudo -u "$u" -H python3 - "$h/.claude.json" "$dir" <<'PY2' || warn "could not pre-trust $dir"
+  sudo -u "$u" -H python3 - "$h/.claude.json" "$dir" <<'PY2' || { note "could not pre-trust $dir"; return 1; }
 import json, os, sys
 path, folder = sys.argv[1], sys.argv[2]
 try:
